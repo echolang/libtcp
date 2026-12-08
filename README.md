@@ -13,7 +13,7 @@ TCP sockets for Echo. Bind, connect, accept, and move bytes, with a deadline on 
 From your project directory:
 
 ```bash
-epm add echolang/libtcp --git https://github.com/echolang/libtcp --range ^0.2
+epm add echolang/libtcp
 ```
 
 That writes a `#[requires:]` line and vendors the sources. The C shim travels with the module, so you never write a `#[cc:]` yourself.
