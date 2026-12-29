@@ -4,7 +4,7 @@
  * The platform layer is C behind one contract (c/tcp.h): c/posix.c on macOS
  * and Linux (epoll or kqueue), c/win32.c on Windows (Winsock, wepoll).
  * Deadlines, addresses, frames, the client side of an HTTP/1.1 exchange and the rest are Echo.
- * No TLS, and no HTTP server.
+ * No TLS (libtls is that, over the `Link` in here), and no HTTP server.
  */
 
 #[module: "libtcp"]

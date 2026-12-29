@@ -39,7 +39,7 @@ public struct StreamPair
 }
 
 #[atomic]
-public class Stream : Source, Sink, Pollable
+public class Stream : Source, Sink, Pollable, Link
 {
     public const Address $local;
     public const Address $peer;
@@ -375,6 +375,75 @@ public class Stream : Source, Sink, Pollable
     }
 
     /**
+     * Up to `$count` bytes of an open file from `$offset`, copied by the kernel, without waiting:
+     * `Link::trySendFile`.
+     */
+    public function trySendFile(int32 $file, uint64 $offset, uint64 $count) : result<usize?, Error>
+    {
+        guard $this->writable() else ($e) {
+            return .error($e);
+        }
+        if (!$this->gate->enter()) {
+            return .error(.closed);
+        }
+
+        tcp_err $err = tcp_err();
+        int64 $put = tcp_send_file($this->fd, $file, $offset as int64, $count as int64, &$err);
+        bool $closed = $this->leave();
+
+        return $this->sent($put, $err, $closed);
+    }
+
+    /**
+     * A plain socket has no handshake of its own left once it is connected.
+     */
+    public function tryHandshake() : result<bool, Error>
+    {
+        return .ok(true);
+    }
+
+    /**
+     * Never: what a plain socket has to give is in the kernel, where a poller sees it.
+     */
+    public const function buffered() : bool
+    {
+        return false;
+    }
+
+    /**
+     * Wait until the socket is ready for `$want`, or the peer is gone: false when the deadline
+     * passed first.
+     */
+    public function wait(Interest $want, Deadline $by) : result<bool, Error>
+    {
+        if (!$this->gate->enter()) {
+            return .error(.closed);
+        }
+
+        tcp_err $err = tcp_err();
+        int32 $rc = tcp_wait($this->fd, $want->wire(), $by->ms(), &$err);
+        bool $closed = $this->leave();
+
+        if ($closed || $rc < 0) {
+            return .error(outcome(.poll, $rc as int64, $err, $closed));
+        }
+        return .ok($rc > 0);
+    }
+
+    /**
+     * `$peer`, for code that holds the stream as a `Link`.
+     */
+    public const function remote() : Address
+    {
+        return $this->peer;
+    }
+
+    public const function secure() : bool
+    {
+        return false;
+    }
+
+    /**
      * A plain socket needs exactly what the caller wants.
      */
     public const function needs(Interest? $want) : Interest?
@@ -641,7 +710,6 @@ public class Stream : Source, Sink, Pollable
 
     private function tryGather(const string& $head, const string& $body, usize $from) : result<usize?, Error>
     {
-        usize? $none = null;
         guard $this->writable() else ($e) {
             return .error($e);
         }
@@ -664,11 +732,21 @@ public class Stream : Source, Sink, Pollable
         int64 $put = tcp_try_sendv($this->fd, $h:$ + $inHead, ($headSize - $inHead) as int64, $b:$ + $inBody, ($body->size() - $inBody) as int64, &$err);
         bool $closed = $this->leave();
 
+        return $this->sent($put, $err, $closed);
+    }
+
+    /**
+     * A try write's outcome: the bytes that went (even when a close raced it), null when nothing
+     * could on a stream still open, else the failure.
+     */
+    private function sent(int64 $put, const tcp_err& $err, bool $closed) : result<usize?, Error>
+    {
         if ($put >= 0) {
             usize? $n = $put as usize;
             return .ok($n);
         }
         if ($put == TCP_AGAIN && !$closed) {
+            usize? $none = null;
             return .ok($none);
         }
         return .error(outcome(.write, $put, $err, $closed));

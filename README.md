@@ -6,7 +6,8 @@ TCP sockets for Echo. Bind, connect, accept, and move bytes, with a deadline on 
 - IPv4, IPv6, and unix sockets
 - a `Poller` (epoll, kqueue, wepoll)
 - a buffered `Reader`, an `Outbox`, length-prefixed frames
-- the client side of an HTTP/1.1 exchange: a request head out, an answer's head and body in
+- the client side of an HTTP/1.1 exchange: a request head out, an answer's head and body in, blocking or decoded in a reactor
+- adopting a socket another library made, and releasing one back
 
 ## Installation
 
@@ -159,6 +160,32 @@ guard $poller->add($c, 1, .write, .oneshot) else ($e) {
 
 A connect needs a port 1..65535. Port 0 is `.invalid`.
 
+`StreamOptions.local` binds the socket to a local address before it connects: one interface of several, or the source address a firewall expects. Port `0` lets the system pick, and on Linux it picks at the connect (`IP_BIND_ADDRESS_NO_PORT`), so connections to different destinations can share a local port. It has to be the family connected to, and never a unix socket (`.invalid`). A connect by host name tries only the addresses of its family. With a port of its own, it tries them one at a time instead of racing them, since two attempts cannot bind one port at once.
+
+```echo
+tcp::StreamOptions $opt = tcp::StreamOptions();
+$opt->local = tcp::Address(loopback: 0);
+```
+
+## Adopt and release
+
+A socket another library accepted can become a `Stream`, and a stream can give its descriptor back. A server that answers some connections itself and hands others to a reactor moves them across this way.
+
+```echo
+tcp::Stream $s = guard tcp::Stream::adopt(fd: $fd) else ($e) {
+    die("{$e}");   // the descriptor is closed already
+}
+
+// later: back to the code that expects a blocking socket
+int64 $fd = guard $s->release(blocking: true) else ($e) {
+    die("{$e}");
+}
+```
+
+`adopt(fd:)` takes the descriptor over whatever state it is in. It is made non-blocking and kept from child processes like every socket libtcp opens (SIGPIPE-free on macOS), both endpoints are read from the OS, and the options are applied. From then on the stream closes it. A failure closes it too.
+
+`release` hands the descriptor back open. The stream is closed for every call after it, and the descriptor is the caller's to close. It stays non-blocking unless `blocking: true` asks otherwise. A stream already closed is `.closed`, and one with another call inside is `.invalid`: release from the one thread that drives it. Every `Poller` watching it lets go of the descriptor first, so none goes on reporting it to the new owner. Take the bytes a `Reader` read ahead with `rest()`.
+
 ## Read and write
 
 `read` appends at most `$most` bytes onto `$into`: how many arrived, or null when the deadline passed with nothing. `.eof` once the peer has closed. The read after the last byte is the eof, not the one that took it.
@@ -208,7 +235,7 @@ A path that is empty, holds a NUL, or is longer than the platform takes (103 byt
 
 ## Options
 
-`StreamOptions` is applied when a stream is connected or accepted. Fields with defaults, set by assignment.
+`StreamOptions` is applied when a stream is connected, accepted or adopted. Fields with defaults, set by assignment.
 
 ```echo
 tcp::StreamOptions $opt = tcp::StreamOptions();
@@ -374,9 +401,37 @@ if ($a->status == 101 && $a->has('Upgrade', 'websocket')) {
 
 `answer` reads past interim 1xx answers to the final one, or to a `101`. The reader's `max` caps the head. Bytes past the head stay in the reader: after a `101`, `rest()` is the start of the protocol switched to. `parse` is the same reading for a head you already have.
 
-`body` reads the rest by the framing the head says (`Answer::framing`): none for 1xx, 204 and 304, chunked when the last transfer coding is, `Content-Length`, or up to the close. Chunks come out decoded and trailers are dropped. `$max` caps the body (`.tooLarge`), and a close partway through is `.truncated`. Do not call it for the answer to a HEAD.
+`body` reads the rest by the framing the head says (`Answer::framing`): none for 1xx, 204 and 304, chunked when the last transfer coding is, `Content-Length`, or up to the close. Chunks come out decoded and trailers are dropped. `$max` caps the body (`.tooLarge`), the reader's `max` caps the trailers, and a close partway through is `.truncated`. Do not call it for the answer to a HEAD or a 2xx to a CONNECT.
 
-What is not here yet: keeping a connection for a second request, and streaming a body in either direction. Bytes past a body are dropped, so close the connection after one exchange.
+These calls wait, and bytes past a body are dropped, so close the connection after one exchange. A reactor that keeps connections uses the `Decoder` instead.
+
+### Decoder
+
+The answer decoded as its bytes arrive, for a reactor. It never reads a socket and never waits: fill a `Reader` with `tryFill` when the poller says readable, then ask the decoder what those bytes complete.
+
+```echo
+tcp::http1::Decoder $dec = tcp::http1::Decoder(method: 'GET');   // the request's method
+
+// each time the stream is readable
+result<usize?, tcp::Error> $got = $in->tryFill($stream);       // .eof: guard $dec->eof()
+tcp::http1::Answer? $a = guard $dec->head($in) else ($e) {
+    die("{$e}");
+}
+if ($a != null) {
+    usize $n = guard $dec->body($in, $out, 65536) else ($e) {
+        die("{$e}");
+    }
+}
+if ($dec->done() && $dec->reusable()) {
+    // the next request may go on this connection
+}
+```
+
+`head` returns null until the whole head is buffered, then the answer, reading past interim 1xx answers but a `101`. `body` appends at most `$most` decoded bytes onto `$out` and says how many; 0 means more bytes are needed, or the body is over (`done`). Chunk sizes, extensions and trailers are taken off. Fed a byte at a time or a megabyte at once, the outcome is the same.
+
+The answer to a HEAD, a 1xx, a 204, a 304, a `101` and a 2xx to a CONNECT have no body. After a `101` the bytes in the reader are the new protocol's, and after a 2xx to a CONNECT they are the tunnel's: neither connection is `reusable`. `eof` ends a body that runs to the close, and is `.truncated` for a head or a body by length or chunks that stopped short. Lengths that disagree are `.malformed`.
+
+Nothing past the answer is consumed: the reader keeps it for the next one. `reusable` is true once the answer is done, did not run to the close, was not a `101`, and the peer did not say `Connection: close` (an HTTP/1.0 peer has to say `keep-alive`). One decoder per request.
 
 ## Wire
 
@@ -391,9 +446,34 @@ tcp::wire::putBe32($out, $n);
 
 ## Source and Sink
 
-`Stream` is a `Source` and a `Sink`. The layers above it (frames today, a test double, TLS tomorrow) take those interfaces, not one concrete socket. `Pollable::needs` is the matching hook for a poller: a plain socket answers what you asked; a layer over one may need write readiness to flush ciphertext a read produced.
+`Stream` is a `Source` and a `Sink`. The layers above it (frames today, a test double, TLS tomorrow) take those interfaces, not one concrete socket. `Pollable::needs` is the matching hook for a poller: a plain socket answers what you asked; a layer over one may need write readiness to flush ciphertext a read produced. `Pollable::watched` and `unwatched` tell a source which pollers watch it; their default does nothing, and only an owner that can hand its handle away open (`Stream::release`) needs them.
 
-There is no TLS in this module, and no HTTP server. The seams are there so a layer can sit on a stream without the stream knowing.
+There is no TLS in this module, and no HTTP server. The seams are there so a layer can sit on a stream without the stream knowing. TLS is [libtls](https://github.com/echolang/libtls), the server is [libhttp](https://github.com/echolang/libhttp).
+
+## Link and Acceptor
+
+A `Link` is one connection, whatever carries its bytes: a plain `Stream`, or a TLS session over one. It has everything `Source`, `Sink` and `Pollable` ask for, plus `shutdown`, `finish`, `close` and `remote`. Hold a `Link` and your server works over both.
+
+```echo
+tcp::Link $link = $stream;
+
+guard $poller->add(link: $link, 1, $link->needs(.read) ?? .read, .oneshot);
+```
+
+What a layer adds, and what a plain stream answers:
+
+- **`tryHandshake`** goes as far as it can without waiting, and is true once it is done. A plain stream is done from the start.
+- **`buffered`** is true when a read has bytes that came off the socket already. No poller reports those, so read until null before you wait. A plain stream never has any.
+- **`tryFlush`** is true once everything written is out. A plain stream holds nothing back.
+- **`trySendFile($fd, $offset, $count)`** sends part of an open file, by the kernel on a plain stream. `.unsupported` means this file cannot go that way: read it and write it.
+- **`wait($want, $by)`** waits for one connection without a poller.
+- **`secure`** says whether it is encrypted.
+
+A failure of the layer itself is `.layer`, with the reason.
+
+An `Acceptor` makes a `Link` of an accepted `Stream`: `wrap` is where a TLS server goes.
+
+`Poller::share($listener, $token)` watches one listener from several pollers. On Linux a new connection wakes one of them; elsewhere it wakes all, and the ones too late find nothing to accept.
 
 ## Working here
 

@@ -24,6 +24,7 @@ public enum Op
     case option;
     case poll;
     case wake;
+    case file;
 
     public const function name() : string
     {
@@ -38,6 +39,7 @@ public enum Op
             Op::option => 'option',
             Op::poll => 'poll',
             Op::wake => 'wake',
+            Op::file => 'file',
         };
     }
 }
@@ -124,6 +126,18 @@ public enum Error
      */
     case tooLarge(uint64 $size);
 
+    /**
+     * The system has no way to send this file straight from the disk. Nothing went: read it and
+     * write it.
+     */
+    case unsupported;
+
+    /**
+     * A layer over the connection failed, a TLS handshake or a record that does not decrypt. The
+     * connection is no use after it.
+     */
+    case layer(string $why);
+
     public const function message() : string
     {
         return match ($this) {
@@ -140,6 +154,8 @@ public enum Error
             Error::invalid($why) => $why,
             Error::os($s) => sysText($s),
             Error::tooLarge($size) => "a message of {$size} bytes is over the reader's limit",
+            Error::unsupported => 'this file cannot be sent from the disk',
+            Error::layer($why) => $why,
         };
     }
 
@@ -162,6 +178,8 @@ public enum Error
             Error::invalid($why) => 'invalid',
             Error::os($s) => 'os',
             Error::tooLarge($size) => 'tooLarge',
+            Error::unsupported => 'unsupported',
+            Error::layer($why) => 'layer',
         };
     }
 
@@ -305,6 +323,9 @@ internal function outcome(Op $op, int64 $code, const tcp_err& $err, bool $closed
     }
     if ($code == TCP_TIMEOUT) {
         return .timeout;
+    }
+    if ($code == TCP_UNSUPPORTED) {
+        return .unsupported;
     }
     return failure($op, $err);
 }

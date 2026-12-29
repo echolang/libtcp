@@ -204,7 +204,7 @@ public class Poller
         }
 
         Poller $p = Poller($fd, $waker);
-        guard $p->control(TCP_POLL_ADD, $waker->handle(), POLL_WAKE, .read, .level) else ($e) {
+        guard $p->control(TCP_POLL_ADD, $waker->handle(), POLL_WAKE, TCP_EV_READ, .level) else ($e) {
             return .error($e);
         }
         return .ok($p);
@@ -216,13 +216,7 @@ public class Poller
      */
     public function add<T : Pollable>(const T& $source, uint64 $token, Interest $interest, Trigger $trigger = .level) : status<Error>
     {
-        if ($token == POLL_WAKE) {
-            return .error(.invalid('token 0xFFFFFFFFFFFFFFFF is reserved for the poller wake'));
-        }
-        if ($source->closed()) {
-            return .error(.closed);
-        }
-        guard $this->control(TCP_POLL_ADD, $source->handle(), $token, $interest, $trigger) else ($e) {
+        guard $this->register(TCP_POLL_ADD, $source->closed(), $source->handle(), $token, $interest->wire(), $trigger) else ($e) {
             return .error($e);
         }
         $source->watched($this);
@@ -234,13 +228,53 @@ public class Poller
      */
     public function modify<T : Pollable>(const T& $source, uint64 $token, Interest $interest, Trigger $trigger = .level) : status<Error>
     {
-        if ($token == POLL_WAKE) {
-            return .error(.invalid('token 0xFFFFFFFFFFFFFFFF is reserved for the poller wake'));
+        return $this->register(TCP_POLL_MODIFY, $source->closed(), $source->handle(), $token, $interest->wire(), $trigger);
+    }
+
+    /**
+     * `add` for a connection held as a `Link`.
+     */
+    public function add(link: const Link& $source, uint64 $token, Interest $interest, Trigger $trigger = .level) : status<Error>
+    {
+        guard $this->register(TCP_POLL_ADD, $source->closed(), $source->handle(), $token, $interest->wire(), $trigger) else ($e) {
+            return .error($e);
         }
+        $source->watched($this);
+        return .ok;
+    }
+
+    /**
+     * `modify` for a connection held as a `Link`.
+     */
+    public function modify(link: const Link& $source, uint64 $token, Interest $interest, Trigger $trigger = .level) : status<Error>
+    {
+        return $this->register(TCP_POLL_MODIFY, $source->closed(), $source->handle(), $token, $interest->wire(), $trigger);
+    }
+
+    /**
+     * `remove` for a connection held as a `Link`.
+     */
+    public function remove(link: const Link& $source) : status<Error>
+    {
         if ($source->closed()) {
             return .error(.closed);
         }
-        return $this->control(TCP_POLL_MODIFY, $source->handle(), $token, $interest, $trigger);
+        guard $this->control(TCP_POLL_REMOVE, $source->handle(), 0, TCP_EV_READ, .level) else ($e) {
+            return .error($e);
+        }
+        $source->unwatched($this);
+        return .ok;
+    }
+
+    /**
+     * Watch a listener several pollers accept from, one per thread, level-triggered. On Linux a
+     * new connection wakes one of them (EPOLLEXCLUSIVE); elsewhere it wakes all, and the ones
+     * that lose the race find nothing to accept. `remove` and `share` again to pause; `modify`
+     * does not take it.
+     */
+    public function share(const Listener& $listener, uint64 $token) : status<Error>
+    {
+        return $this->register(TCP_POLL_ADD, $listener->closed(), $listener->handle(), $token, TCP_EV_READ | TCP_EV_SHARED, .level);
     }
 
     /**
@@ -262,7 +296,7 @@ public class Poller
         if ($source->closed()) {
             return .error(.closed);
         }
-        guard $this->control(TCP_POLL_REMOVE, $source->handle(), 0, .read, .level) else ($e) {
+        guard $this->control(TCP_POLL_REMOVE, $source->handle(), 0, TCP_EV_READ, .level) else ($e) {
             return .error($e);
         }
         $source->unwatched($this);
@@ -284,7 +318,7 @@ public class Poller
      */
     internal function forget(int64 $handle) : void
     {
-        status<Error> $removed = $this->control(TCP_POLL_REMOVE, $handle, 0, .read, .level);
+        status<Error> $removed = $this->control(TCP_POLL_REMOVE, $handle, 0, TCP_EV_READ, .level);
     }
 
     /**
@@ -315,10 +349,25 @@ public class Poller
         return .ok;
     }
 
-    private function control(int32 $op, int64 $handle, uint64 $token, Interest $interest, Trigger $trigger) : status<Error>
+    /**
+     * Register a source, or change how it is: the poller's own token and a closed source are
+     * refused. `$events` is `TCP_EV_*`.
+     */
+    private function register(int32 $op, bool $closed, int64 $handle, uint64 $token, int32 $events, Trigger $trigger) : status<Error>
+    {
+        if ($token == POLL_WAKE) {
+            return .error(.invalid('token 0xFFFFFFFFFFFFFFFF is reserved for the poller wake'));
+        }
+        if ($closed) {
+            return .error(.closed);
+        }
+        return $this->control($op, $handle, $token, $events, $trigger);
+    }
+
+    private function control(int32 $op, int64 $handle, uint64 $token, int32 $events, Trigger $trigger) : status<Error>
     {
         tcp_err $err = tcp_err();
-        if (tcp_poll_ctl($this->fd, $op, $handle, $token, $interest->wire(), $trigger->wire(), &$err) < 0) {
+        if (tcp_poll_ctl($this->fd, $op, $handle, $token, $events, $trigger->wire(), &$err) < 0) {
             return .error(failure(.poll, $err));
         }
         return .ok;

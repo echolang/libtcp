@@ -1,0 +1,155 @@
+/**
+ * One connection, whatever carries its bytes: a plain `Stream`, or a TLS session over one. A
+ * server or a client that holds a `Link` works over both and never asks which.
+ *
+ * An interface cannot extend another, so `Link` spells out what `Source`, `Sink` and `Pollable`
+ * ask for too, and a conformer names all four.
+ */
+
+namespace tcp;
+
+/**
+ * A connection held by what it does. Every method may be called from any thread, and `close` ends
+ * the calls blocked in the others.
+ */
+public interface Link
+{
+    /**
+     * `Source::read`.
+     */
+    function read(string& $into, usize $most, Deadline $by) : result<usize?, Error>;
+
+    /**
+     * `Source::tryRead`.
+     */
+    function tryRead(string& $into, usize $most) : result<usize?, Error>;
+
+    /**
+     * `Sink::write`.
+     */
+    function write(const string& $bytes, Deadline $by) : status<Error>;
+
+    /**
+     * `Sink::write`, a head and a body.
+     */
+    function write(const string& $head, const string& $body, Deadline $by) : status<Error>;
+
+    /**
+     * `Sink::tryWrite`. Bytes a layer took count as sent, though it may still hold some of them:
+     * a message is out once `tryFlush` answers true.
+     */
+    function tryWrite(const string& $bytes, usize $from) : result<usize?, Error>;
+
+    /**
+     * `Sink::tryFlush`.
+     */
+    function tryFlush() : result<bool, Error>;
+
+    /**
+     * Send up to `$count` bytes of the open file `$file` (`std::io::file::fd()`) from `$offset`
+     * without waiting: how many went, 0 when the file ends there, or null when nothing could go
+     * now. A plain socket has the kernel copy them; a layer reads and writes. `.unsupported` when
+     * the kernel cannot serve this file: read it and write it instead.
+     */
+    function trySendFile(int32 $file, uint64 $offset, uint64 $count) : result<usize?, Error>;
+
+    /**
+     * Take the opening handshake as far as it goes without waiting: true once it is done, and
+     * from the start on a plain socket. Until then wait for what `needs(null)` says, and call
+     * again.
+     */
+    function tryHandshake() : result<bool, Error>;
+
+    /**
+     * Whether a read has bytes to give that came off the socket already. No poller reports
+     * those: read until null before waiting on one.
+     */
+    const function buffered() : bool;
+
+    /**
+     * Wait until a call for `$want` may get somewhere, or the peer is gone, which the next call
+     * says: false when the deadline passed first.
+     */
+    function wait(Interest $want, Deadline $by) : result<bool, Error>;
+
+    /**
+     * Shut one direction or both. A layer says its goodbye before the write side goes.
+     */
+    function shutdown(Direction $which) : status<Error>;
+
+    /**
+     * Close once the peer has read what was sent: `Stream::finish`.
+     */
+    function finish(Deadline $by) : status<Error>;
+
+    /**
+     * Close now, from any thread.
+     */
+    function close() : void;
+
+    /**
+     * True once this side closed it.
+     */
+    const function closed() : bool;
+
+    /**
+     * The peer's address.
+     */
+    const function remote() : Address;
+
+    /**
+     * Whether what goes over it is encrypted.
+     */
+    const function secure() : bool;
+
+    /**
+     * `Pollable::handle`.
+     */
+    const function handle() : int64;
+
+    /**
+     * `Pollable::needs`.
+     */
+    const function needs(Interest? $want) : Interest?;
+
+    /**
+     * `Pollable::watched`.
+     */
+    const function watched(const Poller& $by) : void;
+
+    /**
+     * `Pollable::unwatched`.
+     */
+    const function unwatched(const Poller& $by) : void;
+}
+
+/**
+ * What a server puts between accepting a connection and serving it: a TLS server wraps each one in
+ * a session of its own. Used by every accepting thread at once.
+ */
+public interface Acceptor
+{
+    /**
+     * `$stream` as the link to serve. It does not wait and sends nothing: `Link::tryHandshake`
+     * does. A failure closes the stream.
+     */
+    function wrap(Stream $stream) : result<Link, Error>;
+}
+
+/**
+ * Append at most `$most` bytes of the open file `$file` from `$offset` onto `$into`, not using the
+ * file's own position: how many, 0 at its end.
+ */
+public function readFileAt(int32 $file, uint64 $offset, usize $most, string& $into) : result<usize, Error>
+{
+    if ($into->room() < $most) {
+        $into->reserve($into->size() + $most);
+    }
+    tcp_err $err = tcp_err();
+    int64 $got = tcp_read_file($file, $offset as int64, $into->spare(), $most as int64, &$err);
+    if ($got < 0) {
+        return .error(failure(.file, $err));
+    }
+    $into->commit($got as usize);
+    return .ok($got as usize);
+}

@@ -34,6 +34,9 @@
 /* a try call would have had to wait */
 #define TCP_AGAIN (-4)
 
+/* this file cannot go through tcp_send_file (a filesystem or a system without it): copy it instead */
+#define TCP_UNSUPPORTED (-5)
+
 /*
  * Failure kinds: what a caller branches on, the same on every platform.
  * err->code keeps the OS number (errno, a WSA code, or for TCP_K_RESOLVE
@@ -214,6 +217,25 @@ int64_t tcp_try_recv(int64_t h, uint8_t *buf, int64_t len, tcp_err *err);
 /* the gathered try send: bytes sent from a then b, in order, or TCP_AGAIN */
 int64_t tcp_try_sendv(int64_t h, const uint8_t *a, int64_t alen, const uint8_t *b, int64_t blen, tcp_err *err);
 
+/*
+ * Up to count bytes of the open file file, from offset, onto h without
+ * waiting, copied by the kernel where it can. The file's own position is not
+ * used. Bytes sent (may be fewer than count), 0 when the file ended at
+ * offset, TCP_AGAIN, TCP_UNSUPPORTED, or TCP_ERR. file is a C runtime
+ * descriptor, on Windows too.
+ */
+int64_t tcp_send_file(int64_t h, int32_t file, int64_t offset, int64_t count, tcp_err *err);
+
+/* up to len bytes of file from offset into buf: how many, 0 at its end, or TCP_ERR */
+int64_t tcp_read_file(int32_t file, int64_t offset, uint8_t *buf, int64_t len, tcp_err *err);
+
+/*
+ * Wait until h is ready for interest (TCP_EV_READ and/or TCP_EV_WRITE), or
+ * has hung up or failed, so the next call on it says how: 1, 0 when
+ * timeout_ms passed first, or TCP_ERR.
+ */
+int32_t tcp_wait(int64_t h, int32_t interest, int32_t timeout_ms, tcp_err *err);
+
 /* half or full shutdown; 0, or TCP_ERR */
 int32_t tcp_shutdown(int64_t h, int32_t how, tcp_err *err);
 
@@ -263,6 +285,14 @@ int32_t tcp_error_text(int32_t kind, int32_t code, char *buf, int32_t len);
 #define TCP_EV_WRITE 2
 #define TCP_EV_HANGUP 4
 #define TCP_EV_ERROR 8
+
+/*
+ * With TCP_EV_READ in an ADD: the handle is a listener several polls watch,
+ * and a new connection should wake one of them, not all. Linux has that
+ * (EPOLLEXCLUSIVE). Elsewhere it is a plain registration: every poll hears of
+ * the connection, and those that lose the race to accept find nothing.
+ */
+#define TCP_EV_SHARED 16
 
 /* the most events one tcp_poll_wait hands back, whatever max asks for */
 #define TCP_POLL_BATCH 256

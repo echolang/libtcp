@@ -31,7 +31,10 @@
 #include <mstcpip.h>
 #include <windows.h>
 
+#include <errno.h>
+#include <io.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,6 +75,9 @@ typedef struct listener {
     SOCKET s;
     int64_t wake;
 } listener;
+
+/* UCRT's stdlib.h has it; declared again for headers that leave it out */
+_invalid_parameter_handler __cdecl _set_thread_local_invalid_parameter_handler(_invalid_parameter_handler handler);
 
 /* the most one send hands Winsock: see tcp_sendv */
 #define SEND_CHUNK (64 * 1024)
@@ -613,6 +619,12 @@ static int accept_again(int code)
     return would_block(code) || code == WSAECONNRESET;
 }
 
+/* Winsock answers WSAENOBUFS too when the process can have no more sockets: the caller has to back off from both */
+static int64_t accept_failed(tcp_err *err, int code)
+{
+    return code == WSAENOBUFS ? fail_as(err, TCP_K_NO_FILES, code) : fail(err, code);
+}
+
 int64_t tcp_listener_socket(int64_t l)
 {
     return (int64_t)((listener *)(intptr_t)l)->s;
@@ -634,7 +646,7 @@ int64_t tcp_accept(int64_t l, int32_t timeout_ms, tcp_addr *peer, tcp_err *err)
     }
 
     if (!accept_again(code)) {
-        return fail(err, code);
+        return accept_failed(err, code);
     }
 
     deadline = deadline_of(timeout_ms);
@@ -658,7 +670,7 @@ int64_t tcp_accept(int64_t l, int32_t timeout_ms, tcp_addr *peer, tcp_err *err)
         }
 
         if (!accept_again(code)) {
-            return fail(err, code);
+            return accept_failed(err, code);
         }
 
         if (left_ms(deadline) == 0) {
@@ -680,7 +692,7 @@ int64_t tcp_try_accept(int64_t l, tcp_addr *peer, tcp_err *err)
         return TCP_AGAIN;
     }
 
-    return fail(err, code);
+    return accept_failed(err, code);
 }
 
 void tcp_listener_cancel(int64_t l)
@@ -1181,6 +1193,108 @@ int64_t tcp_try_sendv(int64_t h, const uint8_t *a, int64_t alen, const uint8_t *
     }
 
     return fail(err, code);
+}
+
+/*
+ * The UCRT ends the process when _get_osfhandle is given an fd that is not
+ * open. With this handler on the thread it answers INVALID_HANDLE_VALUE.
+ */
+static void ignore_invalid(const wchar_t *expr, const wchar_t *func, const wchar_t *file, unsigned int line, uintptr_t reserved)
+{
+    (void)expr;
+    (void)func;
+    (void)file;
+    (void)line;
+    (void)reserved;
+}
+
+/* a positional read. it moves the file's own position on Windows, which nothing here reads by */
+int64_t tcp_read_file(int32_t file, int64_t offset, uint8_t *buf, int64_t len, tcp_err *err)
+{
+    _invalid_parameter_handler old;
+    OVERLAPPED ov;
+    HANDLE h;
+    DWORD got = 0;
+
+    if (offset < 0 || len < 0) {
+        return fail_as(err, TCP_K_INVALID, WSAEINVAL);
+    }
+
+    old = _set_thread_local_invalid_parameter_handler(ignore_invalid);
+    h = (HANDLE)_get_osfhandle((int)file);
+    _set_thread_local_invalid_parameter_handler(old);
+    if (h == INVALID_HANDLE_VALUE) {
+        return fail(err, ERROR_INVALID_HANDLE);
+    }
+
+    memset(&ov, 0, sizeof ov);
+    ov.Offset = (DWORD)((uint64_t)offset & 0xffffffffULL);
+    ov.OffsetHigh = (DWORD)((uint64_t)offset >> 32);
+
+    if (!ReadFile(h, buf, (DWORD)(len > INT_MAX ? INT_MAX : len), &got, &ov)) {
+        int code = (int)GetLastError();
+
+        return code == ERROR_HANDLE_EOF ? 0 : fail(err, code);
+    }
+
+    return (int64_t)got;
+}
+
+/*
+ * Read and sent: TransmitFile serves two at a time on a client Windows, and does not stop part way
+ * on a non-blocking socket. What was read and not taken is read again by the next call.
+ */
+int64_t tcp_send_file(int64_t h, int32_t file, int64_t offset, int64_t count, tcp_err *err)
+{
+    uint8_t *buf;
+    int64_t got;
+
+    if (offset < 0 || count < 0) {
+        return fail_as(err, TCP_K_INVALID, WSAEINVAL);
+    }
+
+    if (count == 0) {
+        return 0;
+    }
+
+    if (count > SEND_CHUNK) {
+        count = SEND_CHUNK;
+    }
+
+    buf = malloc((size_t)count);
+    if (buf == NULL) {
+        return fail(err, ERROR_NOT_ENOUGH_MEMORY);
+    }
+
+    got = tcp_read_file(file, offset, buf, count, err);
+    if (got > 0) {
+        got = tcp_try_sendv(h, buf, got, NULL, 0, err);
+    }
+
+    free(buf);
+    return got;
+}
+
+/* WSAPoll, not select: a connected socket has none of its connect trouble, and select has two threads waiting on one socket starve each other */
+int32_t tcp_wait(int64_t h, int32_t interest, int32_t timeout_ms, tcp_err *err)
+{
+    int64_t deadline = deadline_of(timeout_ms);
+    WSAPOLLFD p;
+    int rc;
+
+    for (;;) {
+        p.fd = (SOCKET)h;
+        p.events = (SHORT)((interest & TCP_EV_READ ? POLLRDNORM : 0) | (interest & TCP_EV_WRITE ? POLLWRNORM : 0));
+        p.revents = 0;
+        rc = WSAPoll(&p, 1, left_ms(deadline));
+        if (rc >= 0) {
+            return rc > 0;
+        }
+
+        if (WSAGetLastError() != WSAEINTR) {
+            return (int32_t)fail(err, WSAGetLastError());
+        }
+    }
 }
 
 int32_t tcp_shutdown(int64_t h, int32_t how, tcp_err *err)

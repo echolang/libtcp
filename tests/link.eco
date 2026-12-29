@@ -1,0 +1,245 @@
+/**
+ * A connection held as a `Link`: the same bytes through the interface as through the stream, on a
+ * poller, and files sent from the disk.
+ */
+
+use std::fs;
+use std::io;
+use std::thread;
+
+/**
+ * Both ends of a connection as links.
+ */
+internal struct LinkPair
+{
+    public tcp::Link $a;
+    public tcp::Link $b;
+}
+
+internal function linkedPair() : LinkPair
+{
+    tcp::StreamPair $p = connectedPair();
+    return LinkPair($p->client, $p->server);
+}
+
+/**
+ * What `$l` reads until the peer is done.
+ */
+internal function drainLink(tcp::Link $l) : string
+{
+    string $all = '';
+    while (true) {
+        result<usize?, tcp::Error> $got = $l->read($all, 65536, ms(5000));
+        if (!$got->has_value()) {
+            assert(failed($got) == 'eof', 'the peer closes cleanly');
+            return $all;
+        }
+        assert($got->unwrap() != null, 'bytes within the deadline');
+    }
+}
+
+/**
+ * A file of known bytes, open for reading, and gone with the value.
+ */
+internal class Scratch
+{
+    public io::file $file;
+    private fs::path $at;
+
+    public constructor(const string& $name, const string& $bytes)
+    {
+        int64 $pid = std::env::pid() as int64;
+        $this->at = std::env::tmp() / "libtcp-{$pid}-{$name}";
+        guard fs::writefile($this->at, $bytes) else ($e) {
+            die("write: {$e}");
+        }
+        io::file $f = guard fs::open($this->at, .read) else ($e) {
+            die("open: {$e}");
+        }
+        $this->file = $f;
+    }
+
+    destructor()
+    {
+        $this->file->close();
+        result<bool, io::ioerror> $removed = fs::remove($this->at);
+    }
+
+    public const function fd() : int32
+    {
+        return $this->file->fd();
+    }
+}
+
+test a_link_reads_and_writes_as_its_stream_does
+{
+    LinkPair $p = linkedPair();
+    guard $p->a->write('head ', 'body', ms(2000));
+    string $got = '';
+    usize? $n = guard $p->b->read($got, 64, ms(2000));
+    assert($got == 'head body');
+    usize? $none = guard $p->b->tryRead($got, 64);
+    assert($none == null, 'nothing more yet');
+    assert(!$p->a->secure());
+    assert(!$p->a->buffered());
+    bool $ready = guard $p->a->tryHandshake();
+    assert($ready, 'a plain link has no handshake');
+}
+
+test a_link_waits_for_what_it_is_asked
+{
+    LinkPair $p = linkedPair();
+    bool $quiet = guard $p->a->wait(.read, ms(20));
+    assert(!$quiet, 'nothing to read');
+    bool $room = guard $p->a->wait(.write, ms(1000));
+    assert($room, 'room to write');
+    guard $p->b->write('x', ms(1000));
+    bool $came = guard $p->a->wait(.read, ms(1000));
+    assert($came, 'a byte came');
+}
+
+test closing_a_link_ends_a_wait_on_it
+{
+    LinkPair $p = linkedPair();
+    tcp::Link $a = $p->a;
+    thread::task<string> $waiting = guard thread::spawn(function() : string {
+        return failed($a->wait(.read, ms(10000)));
+    }) else ($e) {
+        die('spawn failed');
+    }
+    thread::sleep(30);
+    $p->a->close();
+    assert($waiting->wait() == 'closed');
+}
+
+test a_link_on_a_poller
+{
+    LinkPair $p = linkedPair();
+    tcp::Poller $poll = guard tcp::Poller::open();
+    guard $poll->add(link: $p->b, 7, .read, .oneshot);
+    guard $p->a->write('one', ms(1000));
+    array<tcp::Event> $out = array<tcp::Event>();
+    guard $poll->wait($out, ms(2000));
+    assert($out->count() == 1 && $out[0]->token == 7);
+    string $got = '';
+    usize? $n = guard $p->b->tryRead($got, 64);
+    guard $p->a->write('two', ms(1000));
+    guard $poll->wait($out, ms(50));
+    assert($out->empty(), 'a oneshot stays quiet');
+    guard $poll->modify(link: $p->b, 8, .read, .oneshot);
+    guard $poll->wait($out, ms(2000));
+    assert($out->count() == 1 && $out[0]->token == 8, 'armed again under a new token');
+    guard $poll->remove(link: $p->b);
+    guard $p->a->write('three', ms(1000));
+    guard $poll->wait($out, ms(50));
+    assert($out->empty(), 'removed');
+    $p->b->close();
+    assert(failedStatus($poll->add(link: $p->b, 9, .read)) == 'closed');
+}
+
+test pollers_share_a_listener
+{
+    tcp::Listener $l = listenLocal();
+    tcp::Poller $one = guard tcp::Poller::open();
+    tcp::Poller $two = guard tcp::Poller::open();
+    guard $one->share($l, 1);
+    guard $two->share($l, 1);
+    tcp::Stream $c = connectLocal($l->local->port);
+    array<tcp::Event> $a = array<tcp::Event>();
+    array<tcp::Event> $b = array<tcp::Event>();
+    guard $one->wait($a, ms(200));
+    guard $two->wait($b, ms(200));
+    assert($a->count() + $b->count() >= 1, 'at least one hears of it');
+    tcp::Stream? $first = guard $l->tryAccept();
+    assert($first != null);
+    tcp::Stream? $second = guard $l->tryAccept();
+    assert($second == null, 'one connection, one accept');
+
+    // paused and back
+    guard $one->remove($l);
+    guard $two->remove($l);
+    tcp::Stream $d = connectLocal($l->local->port);
+    guard $one->wait($a, ms(50));
+    assert($a->empty(), 'paused');
+    guard $one->share($l, 2);
+    guard $one->wait($a, ms(2000));
+    assert($a->count() == 1 && $a[0]->token == 2, 'back');
+}
+
+test a_file_goes_out_whole_from_any_offset
+{
+    string $bytes = pattern(3000000);
+    Scratch $f = Scratch('whole', $bytes);
+    LinkPair $p = linkedPair();
+    tcp::Link $a = $p->a;
+    int32 $fd = $f->fd();
+    thread::task<bool> $sending = guard thread::spawn(function() : bool {
+        uint64 $at = 1000;
+        while ($at < 3000000) {
+            usize? $put = guard $a->trySendFile($fd, $at, 3000000 - $at) else {
+                return false;
+            }
+            usize $n = guard $put else {
+                bool $room = guard $a->wait(.write, ms(5000)) else {
+                    return false;
+                }
+                continue;
+            }
+            $at = $at + ($n as uint64);
+        }
+        usize? $past = guard $a->trySendFile($fd, 3000000, 10) else {
+            return false;
+        }
+        $a->close();
+        return ($past ?? 1) == 0;
+    }) else ($e) {
+        die('spawn failed');
+    }
+    string $got = drainLink($p->b);
+    assert($sending->wait(), 'sent, and nothing past the end');
+    int64 $at = firstDiff($got, string($bytes->sub(1000, 2999000)));
+    expect($at == -1, "differs at {$at}");
+}
+
+test a_full_socket_takes_no_more_of_a_file
+{
+    Scratch $f = Scratch('full', pattern(1 << 20));
+    LinkPair $p = linkedPair();
+    int32 $sent = 0;
+    while ($sent < 10000) {
+        usize? $put = guard $p->a->trySendFile($f->fd(), 0, 1 << 20);
+        if ($put == null) {
+            return;
+        }
+        $sent++;
+    }
+    die('a peer that never reads took 10 GiB');
+}
+
+test sending_a_file_to_a_peer_that_is_gone_fails
+{
+    Scratch $f = Scratch('gone', pattern(1 << 20));
+    LinkPair $p = linkedPair();
+    $p->b->close();
+    int32 $tries = 0;
+    while ($tries < 200) {
+        result<usize?, tcp::Error> $put = $p->a->trySendFile($f->fd(), 0, 1 << 20);
+        if (!$put->has_value()) {
+            assert($put->failure()->gone(), 'reset, and the process lives');
+            return;
+        }
+        thread::sleep(5);
+        $tries++;
+    }
+    die('never failed');
+}
+
+test a_file_is_read_at_an_offset
+{
+    Scratch $f = Scratch('at', 'hello world');
+    string $into = '> ';
+    usize $n = guard tcp::readFileAt($f->fd(), 6, 100, $into);
+    assert($n == 5 && $into == '> world');
+    usize $end = guard tcp::readFileAt($f->fd(), 11, 100, $into);
+    assert($end == 0, 'the end');
+}

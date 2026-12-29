@@ -31,6 +31,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,7 @@
 #if defined(__linux__)
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/sendfile.h>
 #define TCP_EPOLL 1
 /* Linux 4.2; a libc older than that leaves it out */
 #ifndef IP_BIND_ADDRESS_NO_PORT
@@ -60,6 +62,10 @@
 #if defined(__APPLE__)
 /* BSD sockaddrs carry their own length */
 #define TCP_SUN_LEN 1
+
+/* <sys/socket.h> hides it under _POSIX_C_SOURCE */
+struct sf_hdtr;
+extern int sendfile(int, int, off_t, off_t *, struct sf_hdtr *, int);
 #endif
 
 #include "common.h"
@@ -922,7 +928,7 @@ int64_t tcp_recv(int64_t h, uint8_t *buf, int64_t len, int32_t timeout_ms, tcp_e
     }
 }
 
-/* one sendmsg of up to two buffers, IO_MAX in all, that never waits: bytes sent, TCP_AGAIN, or TCP_ERR */
+/* one send of up to two buffers, IO_MAX in all, that never waits: bytes sent, TCP_AGAIN, or TCP_ERR */
 static int64_t send_now(int64_t h, const uint8_t *a, int64_t alen, const uint8_t *b, int64_t blen, tcp_err *err)
 {
     struct iovec iov[2];
@@ -936,17 +942,24 @@ static int64_t send_now(int64_t h, const uint8_t *a, int64_t alen, const uint8_t
         blen = IO_MAX - alen;
     }
 
-    memset(&msg, 0, sizeof msg);
-    iov[0].iov_base = (void *)a;
-    iov[0].iov_len = (size_t)alen;
-    iov[1].iov_base = (void *)b;
-    iov[1].iov_len = (size_t)blen;
-    msg.msg_iov = iov;
-    msg.msg_iovlen = blen > 0 ? 2 : 1;
+    /* most sends are one buffer, and gathering one costs the kernel more than sending it */
+    if (alen == 0 || blen == 0) {
+        do {
+            put = send((int)h, alen > 0 ? a : b, (size_t)(alen > 0 ? alen : blen), SEND_FLAGS);
+        } while (put < 0 && errno == EINTR);
+    } else {
+        memset(&msg, 0, sizeof msg);
+        iov[0].iov_base = (void *)a;
+        iov[0].iov_len = (size_t)alen;
+        iov[1].iov_base = (void *)b;
+        iov[1].iov_len = (size_t)blen;
+        msg.msg_iov = iov;
+        msg.msg_iovlen = 2;
 
-    do {
-        put = sendmsg((int)h, &msg, SEND_FLAGS);
-    } while (put < 0 && errno == EINTR);
+        do {
+            put = sendmsg((int)h, &msg, SEND_FLAGS);
+        } while (put < 0 && errno == EINTR);
+    }
 
     if (put >= 0) {
         return (int64_t)put;
@@ -1012,6 +1025,119 @@ int64_t tcp_try_sendv(int64_t h, const uint8_t *a, int64_t alen, const uint8_t *
     }
 
     return send_now(h, a, alen, b, blen, err);
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+/* an errno that says sendfile cannot serve this file at all: an SMB or NFS mount on macOS, some FUSE and special filesystems on linux */
+static int sendfile_unsupported(int code)
+{
+    return code == EINVAL || code == ENOSYS || code == ENOTSUP || code == EOPNOTSUPP;
+}
+#endif
+
+int64_t tcp_send_file(int64_t h, int32_t file, int64_t offset, int64_t count, tcp_err *err)
+{
+    if (offset < 0 || count < 0) {
+        return fail_as(err, TCP_K_INVALID, EINVAL);
+    }
+
+    if (count == 0) {
+        return 0;
+    }
+
+    if (count > IO_MAX) {
+        count = IO_MAX;
+    }
+
+#if defined(__linux__)
+    {
+        /*
+         * sendfile has no MSG_NOSIGNAL, and raises SIGPIPE for a peer that is gone: the signal is
+         * blocked around the call, and one it raised is taken off the thread before it is unblocked.
+         * A caller that blocks SIGPIPE itself keeps it pending.
+         */
+        sigset_t pipe_set;
+        sigset_t old;
+        off_t off = (off_t)offset;
+        ssize_t put;
+        int code;
+
+        sigemptyset(&pipe_set);
+        sigaddset(&pipe_set, SIGPIPE);
+        pthread_sigmask(SIG_BLOCK, &pipe_set, &old);
+
+        do {
+            put = sendfile((int)h, (int)file, &off, (size_t)count);
+        } while (put < 0 && errno == EINTR);
+
+        code = errno;
+        if (put < 0 && code == EPIPE && !sigismember(&old, SIGPIPE)) {
+            struct timespec zero = {0, 0};
+
+            while (sigtimedwait(&pipe_set, NULL, &zero) < 0 && errno == EINTR) {
+            }
+        }
+
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        if (put >= 0) {
+            return (int64_t)put;
+        }
+
+        if (would_block(code)) {
+            return TCP_AGAIN;
+        }
+
+        return sendfile_unsupported(code) ? TCP_UNSUPPORTED : fail(err, code);
+    }
+#elif defined(__APPLE__)
+    for (;;) {
+        off_t len = (off_t)count;
+        int rc = sendfile((int)file, (int)h, (off_t)offset, &len, NULL, 0);
+
+        /* a full socket or a signal still says how much went */
+        if (rc == 0 || len > 0) {
+            return (int64_t)len;
+        }
+
+        if (errno == EINTR) {
+            continue;
+        }
+
+        if (would_block(errno)) {
+            return TCP_AGAIN;
+        }
+
+        return sendfile_unsupported(errno) ? TCP_UNSUPPORTED : fail(err, errno);
+    }
+#else
+    (void)h;
+    (void)file;
+    (void)err;
+    return TCP_UNSUPPORTED;
+#endif
+}
+
+int64_t tcp_read_file(int32_t file, int64_t offset, uint8_t *buf, int64_t len, tcp_err *err)
+{
+    ssize_t got;
+
+    if (offset < 0 || len < 0) {
+        return fail_as(err, TCP_K_INVALID, EINVAL);
+    }
+
+    do {
+        got = pread((int)file, buf, (size_t)(len > IO_MAX ? IO_MAX : len), (off_t)offset);
+    } while (got < 0 && errno == EINTR);
+
+    return got < 0 ? fail(err, errno) : (int64_t)got;
+}
+
+int32_t tcp_wait(int64_t h, int32_t interest, int32_t timeout_ms, tcp_err *err)
+{
+    short events = (short)((interest & TCP_EV_READ ? POLLIN : 0) | (interest & TCP_EV_WRITE ? POLLOUT : 0));
+    int ready = wait_for((int)h, events, deadline_of(timeout_ms), -1, err);
+
+    return ready < 0 ? TCP_ERR : ready > 0;
 }
 
 int32_t tcp_shutdown(int64_t h, int32_t how, tcp_err *err)
@@ -1265,6 +1391,22 @@ int32_t tcp_poll_ctl(int64_t p, int32_t op, int64_t h, uint64_t token, int32_t i
 
     ev.data.u64 = token;
 
+#ifdef EPOLLEXCLUSIVE
+    /* it takes no other flag but EPOLLIN here; a kernel older than 4.5 refuses it and gets the plain one */
+    if ((interest & TCP_EV_SHARED) && op == TCP_POLL_ADD) {
+        struct epoll_event one = ev;
+
+        one.events = EPOLLIN | EPOLLEXCLUSIVE;
+        if (epoll_ctl((int)p, how, (int)h, &one) == 0) {
+            return 0;
+        }
+
+        if (errno != EINVAL) {
+            return (int32_t)fail(err, errno);
+        }
+    }
+#endif
+
     if (epoll_ctl((int)p, how, (int)h, &ev) != 0) {
         return (int32_t)fail(err, errno);
     }
@@ -1387,6 +1529,10 @@ int64_t tcp_poll_open(tcp_err *err)
     return (int64_t)(intptr_t)p;
 }
 
+/* kpoll.held: 0, or how a handle is registered: HELD, its TCP_EV_* interest, and HELD_ONESHOT */
+#define HELD 0x80
+#define HELD_ONESHOT 0x40
+
 /* room for fd in the token table: 0, or -1 out of memory */
 static int poll_reserve(kpoll *p, int fd)
 {
@@ -1426,6 +1572,22 @@ static int poll_reserve(kpoll *p, int fd)
 static void poll_change(struct kevent *ev, int fd, int16_t filter, unsigned short flags, uint64_t token)
 {
     EV_SET(ev, (uintptr_t)fd, filter, flags | EV_RECEIPT, 0, 0, (void *)(uintptr_t)token);
+}
+
+/* one change for each direction in interest: how many */
+static int poll_changes(struct kevent *ev, int fd, int32_t interest, unsigned short flags, uint64_t token)
+{
+    int n = 0;
+
+    if (interest & TCP_EV_READ) {
+        poll_change(&ev[n++], fd, EVFILT_READ, flags, token);
+    }
+
+    if (interest & TCP_EV_WRITE) {
+        poll_change(&ev[n++], fd, EVFILT_WRITE, flags, token);
+    }
+
+    return n;
 }
 
 /*
@@ -1468,6 +1630,7 @@ int32_t tcp_poll_ctl(int64_t handle, int32_t op, int64_t h, uint64_t token, int3
     kpoll *p = (kpoll *)(intptr_t)handle;
     struct kevent changes[4];
     unsigned short on = EV_ADD | EV_ENABLE | (oneshot ? EV_DISPATCH : 0);
+    uint8_t how;
     int fd = (int)h;
     int n = 0;
     int missing;
@@ -1481,7 +1644,24 @@ int32_t tcp_poll_ctl(int64_t handle, int32_t op, int64_t h, uint64_t token, int3
         return (int32_t)fail_as(err, TCP_K_INVALID, EINVAL);
     }
 
+    how = (uint8_t)(HELD | (interest & (TCP_EV_READ | TCP_EV_WRITE)) | (oneshot ? HELD_ONESHOT : 0));
     pthread_mutex_lock(&p->lock);
+
+    /*
+     * A oneshot armed again as it was, which a server does on every request: its filters are there,
+     * only disabled. One change turns each back on, outside the lock, and a handle closed since
+     * answers ENOENT as it would below.
+     */
+    if (op == TCP_POLL_MODIFY && oneshot && fd < p->cap && p->held[fd] == how && p->tokens[fd] == token) {
+        pthread_mutex_unlock(&p->lock);
+        n = poll_changes(changes, fd, interest, EV_ENABLE | EV_DISPATCH, token);
+        missing = poll_apply(p, changes, n, err);
+        if (missing > 0) {
+            return (int32_t)fail(err, ENOENT);
+        }
+
+        return missing < 0 ? TCP_ERR : 0;
+    }
 
     if (op == TCP_POLL_ADD) {
         if (fd < p->cap && p->held[fd]) {
@@ -1511,13 +1691,7 @@ int32_t tcp_poll_ctl(int64_t handle, int32_t op, int64_t h, uint64_t token, int3
     }
 
     if (op != TCP_POLL_REMOVE) {
-        if (interest & TCP_EV_READ) {
-            poll_change(&changes[n++], fd, EVFILT_READ, on, token);
-        }
-
-        if (interest & TCP_EV_WRITE) {
-            poll_change(&changes[n++], fd, EVFILT_WRITE, on, token);
-        }
+        n += poll_changes(&changes[n], fd, interest, on, token);
     }
 
     missing = poll_apply(p, changes, n, err);
@@ -1544,7 +1718,7 @@ int32_t tcp_poll_ctl(int64_t handle, int32_t op, int64_t h, uint64_t token, int3
     }
 
     if (fd < p->cap) {
-        p->held[fd] = op != TCP_POLL_REMOVE;
+        p->held[fd] = op != TCP_POLL_REMOVE ? how : 0;
         p->tokens[fd] = token;
     }
 
