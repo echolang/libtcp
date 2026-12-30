@@ -61,6 +61,7 @@ internal extern {
     function tcp_try_sendv(int64 $h, ptr<const uint8> $a, int64 $alen, ptr<const uint8> $b, int64 $blen, ptr<tcp_err> $err) : int64;
     function tcp_send_file(int64 $h, int32 $file, int64 $offset, int64 $count, ptr<tcp_err> $err) : int64;
     function tcp_read_file(int32 $file, int64 $offset, ptr<uint8> $buf, int64 $len, ptr<tcp_err> $err) : int64;
+    function tcp_file_left(int32 $file, int64 $offset) : int64;
     function tcp_wait(int64 $h, int32 $interest, int32 $timeoutMs, ptr<tcp_err> $err) : int32;
     function tcp_shutdown(int64 $h, int32 $how, ptr<tcp_err> $err) : int32;
     function tcp_cancel(int64 $h) : void;
@@ -84,6 +85,9 @@ internal const int64 TCP_EOF = -2;
 internal const int64 TCP_TIMEOUT = -3;
 internal const int64 TCP_AGAIN = -4;
 internal const int64 TCP_UNSUPPORTED = -5;
+
+// what `tcp_addr.path` holds, its NUL too: an array length has to be a literal, so it is there twice
+internal const usize TCP_PATH_SIZE = 108;
 
 internal const int32 TCP_LISTEN_REUSE_PORT = 1;
 internal const int32 TCP_LISTEN_DUAL_STACK = 2;

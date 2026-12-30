@@ -1,0 +1,11 @@
+/**
+ * Laws for how much a `Reader` reads at once: always something, never more than the cap, and a
+ * read larger than a chunk never goes past the message it is for.
+ */
+
+namespace tcp;
+
+law readSizeFor::bounded(usize $need, usize $have) => readSizeFor($need, $have) > 0 && readSizeFor($need, $have) <= READ_BIG;
+
+law readSizeFor::stops_at_the_message(usize $need, usize $have) where readSizeFor($need, $have) > READ_CHUNK
+    => $need > $have && readSizeFor($need, $have) <= $need - $have;

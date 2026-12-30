@@ -93,19 +93,34 @@ public function send<W : tcp::Sink>(W $to, const Head& $head, const string& $bod
  */
 public function token(const string& $s) : bool
 {
-    if ($s->empty()) {
-        return false;
+    return !$s->empty() && tokenEnd($s) == $s->size();
+}
+
+/**
+ * Where the first byte of `$s` that is no `tokenByte` is, or its size when there is none.
+ */
+internal function tokenEnd(const string& $s) : usize
+{
+    usize $n = $s->size();
+    usize $i = 0;
+    while ($i < $n && tokenByte($s->byte($i))) {
+        law::invariant($i <= $n);
+        law::invariant(tokenAll($s->sub(0, $i)));
+        $i = $i + 1;
     }
-    foreach (0 .. $s->size() as $i) {
-        uint8 $c = $s->byte($i);
-        bool $alnum = ($c >= 48 && $c <= 57) || ($c >= 65 && $c <= 90) || ($c >= 97 && $c <= 122);
-        // ! # $ % & ' * + - . ^ _ ` | ~
-        bool $mark = $c == 33 || ($c >= 35 && $c <= 39) || $c == 42 || $c == 43 || $c == 45 || $c == 46 || $c == 94 || $c == 95 || $c == 96 || $c == 124 || $c == 126;
-        if (!$alnum && !$mark) {
-            return false;
-        }
-    }
-    return true;
+    return $i;
+}
+
+/**
+ * One character of a token.
+ */
+#[inline]
+internal function tokenByte(uint8 $c) : bool
+{
+    bool $alnum = ($c >= DIGIT_0 && $c <= DIGIT_9) || ($c >= UPPER_A && $c <= UPPER_Z) || ($c >= LOWER_A && $c <= LOWER_Z);
+    // ! # $ % & ' * + - . ^ _ ` | ~
+    bool $mark = $c == 33 || ($c >= 35 && $c <= 39) || $c == 42 || $c == 43 || $c == 45 || $c == 46 || $c == 94 || $c == 95 || $c == 96 || $c == 124 || $c == 126;
+    return $alnum || $mark;
 }
 
 /**
@@ -114,16 +129,31 @@ public function token(const string& $s) : bool
  */
 internal function visible(const string& $s) : bool
 {
-    if ($s->empty()) {
-        return false;
+    return !$s->empty() && visibleEnd($s) == $s->size();
+}
+
+/**
+ * Where the first byte of `$s` that is no `visibleByte` is, or its size when there is none.
+ */
+internal function visibleEnd(const string& $s) : usize
+{
+    usize $n = $s->size();
+    usize $i = 0;
+    while ($i < $n && visibleByte($s->byte($i))) {
+        law::invariant($i <= $n);
+        law::invariant(visibleAll($s->sub(0, $i)));
+        $i = $i + 1;
     }
-    foreach (0 .. $s->size() as $i) {
-        uint8 $c = $s->byte($i);
-        if ($c <= 32 || $c == 127) {
-            return false;
-        }
-    }
-    return true;
+    return $i;
+}
+
+/**
+ * Not a space, a control byte or DEL.
+ */
+#[inline]
+internal function visibleByte(uint8 $c) : bool
+{
+    return $c > SPACE && $c != DELETE;
 }
 
 /**
@@ -132,11 +162,29 @@ internal function visible(const string& $s) : bool
  */
 internal function plain(const string& $s) : bool
 {
-    foreach (0 .. $s->size() as $i) {
-        uint8 $c = $s->byte($i);
-        if ($c == 13 || $c == 10 || $c == 0) {
-            return false;
-        }
+    return plainEnd($s) == $s->size();
+}
+
+/**
+ * Where the first byte of `$s` that is no `plainByte` is, or its size when there is none.
+ */
+internal function plainEnd(const string& $s) : usize
+{
+    usize $n = $s->size();
+    usize $i = 0;
+    while ($i < $n && plainByte($s->byte($i))) {
+        law::invariant($i <= $n);
+        law::invariant(plainAll($s->sub(0, $i)));
+        $i = $i + 1;
     }
-    return true;
+    return $i;
+}
+
+/**
+ * Not a CR, LF or NUL.
+ */
+#[inline]
+internal function plainByte(uint8 $c) : bool
+{
+    return $c != CARRIAGE_RETURN && $c != LINE_FEED && $c != NUL;
 }

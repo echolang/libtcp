@@ -8,56 +8,53 @@
 namespace tcp::wire;
 
 /**
- * Stops the program unless `$n` bytes of `$b` start at `$at`. A release build checks too.
+ * Whether `$n` bytes of `$b` start at `$at`. Every read asks first and stops the program when
+ * they do not, in a release build too.
  */
 #[inline]
-internal function need(string::view $b, usize $at, usize $n) : void
+internal function holds(string::view $b, usize $at, usize $n) : bool
 {
-    if ($at > $b->size || $b->size - $at < $n) {
-        die("tcp::wire: {$n} bytes at {$at} of a string of {$b->size}");
-    }
+    return $at <= $b->size && $b->size - $at >= $n;
 }
+
+// written out a byte at a time, which a release build turns back into one load: a law can read
+// it, and a loop or a nested read is slower
 
 #[inline]
 public function be16(string::view $b, usize $at = 0) : uint16
 {
-    need($b, $at, 2);
-    ptr<const uint8> $d = $b->bytes;
-    return (($d:$[$at] as uint16) << 8) | ($d:$[$at + 1] as uint16);
+    if (!holds($b, $at, 2)) {
+        die("tcp::wire: 2 bytes at {$at} of a string of {$b->size}");
+    }
+    return (($b->byte($at) as uint16) << 8) | ($b->byte($at + 1) as uint16);
 }
 
 #[inline]
 public function be32(string::view $b, usize $at = 0) : uint32
 {
-    need($b, $at, 4);
-    ptr<const uint8> $d = $b->bytes;
-    return (($d:$[$at] as uint32) << 24) | (($d:$[$at + 1] as uint32) << 16) | (($d:$[$at + 2] as uint32) << 8) | ($d:$[$at + 3] as uint32);
+    if (!holds($b, $at, 4)) {
+        die("tcp::wire: 4 bytes at {$at} of a string of {$b->size}");
+    }
+    return (($b->byte($at) as uint32) << 24) | (($b->byte($at + 1) as uint32) << 16) | (($b->byte($at + 2) as uint32) << 8) | ($b->byte($at + 3) as uint32);
 }
 
 #[inline]
 public function be64(string::view $b, usize $at = 0) : uint64
 {
-    need($b, $at, 8);
-    ptr<const uint8> $d = $b->bytes;
-    uint64 $v = 0;
-    usize $i = 0;
-    while ($i < 8) {
-        $v = ($v << 8) | ($d:$[$at + $i] as uint64);
-        $i = $i + 1;
+    if (!holds($b, $at, 8)) {
+        die("tcp::wire: 8 bytes at {$at} of a string of {$b->size}");
     }
-    return $v;
+    return (($b->byte($at) as uint64) << 56) | (($b->byte($at + 1) as uint64) << 48) | (($b->byte($at + 2) as uint64) << 40) | (($b->byte($at + 3) as uint64) << 32)
+        | (($b->byte($at + 4) as uint64) << 24) | (($b->byte($at + 5) as uint64) << 16) | (($b->byte($at + 6) as uint64) << 8) | ($b->byte($at + 7) as uint64);
 }
-
-// the little-endian reads are one checked load each: every target Echo builds for is
-// little-endian and allows an unaligned load
 
 #[inline]
 public function le16(string::view $b, usize $at = 0) : uint16
 {
-    need($b, $at, 2);
-    ptr<const uint8> $d = $b->bytes;
-    ptr<const uint16> $w = ($d:$ + $at) as ptr<const uint16>;
-    return $w:$[0];
+    if (!holds($b, $at, 2)) {
+        die("tcp::wire: 2 bytes at {$at} of a string of {$b->size}");
+    }
+    return ($b->byte($at) as uint16) | (($b->byte($at + 1) as uint16) << 8);
 }
 
 /**
@@ -66,27 +63,29 @@ public function le16(string::view $b, usize $at = 0) : uint16
 #[inline]
 public function le24(string::view $b, usize $at = 0) : uint32
 {
-    need($b, $at, 3);
-    ptr<const uint8> $d = $b->bytes;
-    return ($d:$[$at] as uint32) | (($d:$[$at + 1] as uint32) << 8) | (($d:$[$at + 2] as uint32) << 16);
+    if (!holds($b, $at, 3)) {
+        die("tcp::wire: 3 bytes at {$at} of a string of {$b->size}");
+    }
+    return ($b->byte($at) as uint32) | (($b->byte($at + 1) as uint32) << 8) | (($b->byte($at + 2) as uint32) << 16);
 }
 
 #[inline]
 public function le32(string::view $b, usize $at = 0) : uint32
 {
-    need($b, $at, 4);
-    ptr<const uint8> $d = $b->bytes;
-    ptr<const uint32> $w = ($d:$ + $at) as ptr<const uint32>;
-    return $w:$[0];
+    if (!holds($b, $at, 4)) {
+        die("tcp::wire: 4 bytes at {$at} of a string of {$b->size}");
+    }
+    return ($b->byte($at) as uint32) | (($b->byte($at + 1) as uint32) << 8) | (($b->byte($at + 2) as uint32) << 16) | (($b->byte($at + 3) as uint32) << 24);
 }
 
 #[inline]
 public function le64(string::view $b, usize $at = 0) : uint64
 {
-    need($b, $at, 8);
-    ptr<const uint8> $d = $b->bytes;
-    ptr<const uint64> $w = ($d:$ + $at) as ptr<const uint64>;
-    return $w:$[0];
+    if (!holds($b, $at, 8)) {
+        die("tcp::wire: 8 bytes at {$at} of a string of {$b->size}");
+    }
+    return ($b->byte($at) as uint64) | (($b->byte($at + 1) as uint64) << 8) | (($b->byte($at + 2) as uint64) << 16) | (($b->byte($at + 3) as uint64) << 24)
+        | (($b->byte($at + 4) as uint64) << 32) | (($b->byte($at + 5) as uint64) << 40) | (($b->byte($at + 6) as uint64) << 48) | (($b->byte($at + 7) as uint64) << 56);
 }
 
 public function putBe16(string& $into, uint16 $v) : void

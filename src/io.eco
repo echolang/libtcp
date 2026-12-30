@@ -89,7 +89,7 @@ public function readAll<S : Source>(S $src, string& $into, max: usize $max, Dead
 {
     usize $added = 0;
     while (true) {
-        usize $ask = 65536;
+        usize $ask = READ_CHUNK;
         if ($max - $added < $ask) {
             $ask = $max - $added + 1;
         }

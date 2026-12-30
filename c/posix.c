@@ -276,7 +276,7 @@ static int64_t lookup(const char *host, int32_t port, int flags, tcp_addr *out, 
     int32_t n = 0;
     int rc;
 
-    if (host == NULL || host[0] == '\0' || port < 0 || port > 65535 || out == NULL || max <= 0) {
+    if (host == NULL || host[0] == '\0' || port < 0 || port > UINT16_MAX || out == NULL || max <= 0) {
         return fail_as(err, TCP_K_INVALID, EINVAL);
     }
 
@@ -1054,7 +1054,9 @@ int64_t tcp_send_file(int64_t h, int32_t file, int64_t offset, int64_t count, tc
         /*
          * sendfile has no MSG_NOSIGNAL, and raises SIGPIPE for a peer that is gone: the signal is
          * blocked around the call, and one it raised is taken off the thread before it is unblocked.
-         * A caller that blocks SIGPIPE itself keeps it pending.
+         * It copies in chunks, so a peer that goes part way raises it and still answers the bytes
+         * already sent: a short count is checked too, not only a failure. A caller that blocks
+         * SIGPIPE itself keeps it pending.
          */
         sigset_t pipe_set;
         sigset_t old;
@@ -1071,7 +1073,7 @@ int64_t tcp_send_file(int64_t h, int32_t file, int64_t offset, int64_t count, tc
         } while (put < 0 && errno == EINTR);
 
         code = errno;
-        if (put < 0 && code == EPIPE && !sigismember(&old, SIGPIPE)) {
+        if ((put < 0 ? code == EPIPE : put < (ssize_t)count) && !sigismember(&old, SIGPIPE)) {
             struct timespec zero = {0, 0};
 
             while (sigtimedwait(&pipe_set, NULL, &zero) < 0 && errno == EINTR) {
@@ -1132,6 +1134,17 @@ int64_t tcp_read_file(int32_t file, int64_t offset, uint8_t *buf, int64_t len, t
     return got < 0 ? fail(err, errno) : (int64_t)got;
 }
 
+int64_t tcp_file_left(int32_t file, int64_t offset)
+{
+    struct stat st;
+
+    if (offset < 0 || fstat((int)file, &st) != 0 || !S_ISREG(st.st_mode) || (int64_t)st.st_size <= offset) {
+        return 0;
+    }
+
+    return (int64_t)st.st_size - offset;
+}
+
 int32_t tcp_wait(int64_t h, int32_t interest, int32_t timeout_ms, tcp_err *err)
 {
     short events = (short)((interest & TCP_EV_READ ? POLLIN : 0) | (interest & TCP_EV_WRITE ? POLLOUT : 0));
@@ -1168,7 +1181,7 @@ void tcp_close(int64_t h)
 
 int32_t tcp_set_option(int64_t h, int32_t opt, int64_t value, tcp_err *err)
 {
-    int v = value > 0x7fffffff ? 0x7fffffff : value < 0 ? 0 : (int)value;
+    int v = value > INT32_MAX ? INT32_MAX : value < 0 ? 0 : (int)value;
     int rc;
 
     switch (opt) {
@@ -1544,7 +1557,7 @@ static int poll_reserve(kpoll *p, int fd)
         return 0;
     }
 
-    if (fd >= 0x3fffffff) {
+    if (fd >= INT32_MAX / 2) {
         return -1;
     }
 

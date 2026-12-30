@@ -1,0 +1,39 @@
+/**
+ * Laws for the parts of an address read by hand: a port is its digits' value or refused, never
+ * wrapped, and a dotted quad has the shape of one.
+ */
+
+namespace tcp;
+
+law portOf::reads(string $s) where $s->size() >= 1, $s->size() <= 5, digitsFrom($s->view(), $s->size()), worthFrom($s->view(), $s->size(), 0) <= 65535
+    => portOf($s) === (worthFrom($s->view(), $s->size(), 0) as uint16 as uint16?);
+
+law portOf::refuses(string $s)
+    where $s->empty() || $s->size() > 5 || !digitsFrom($s->view(), $s->size()) || worthFrom($s->view(), $s->size(), 0) > 65535
+    => portOf($s) == null;
+
+law dottedQuad::length(string $s) where dottedQuad($s) => $s->size() >= 7 && $s->size() <= 15;
+
+// the last `$left` bytes of `$s` are digits
+internal law function digitsFrom(string::view $s, usize $left) : bool
+{
+    if ($left == 0) {
+        return true;
+    }
+    if ($left > $s->size) {
+        return true;
+    }
+    return $s->byte($s->size - $left) >= 48 && $s->byte($s->size - $left) <= 57 && digitsFrom($s, $left - 1);
+}
+
+// what the last `$left` bytes of `$s` make of a number that reads `$n` so far
+internal law function worthFrom(string::view $s, usize $left, uint32 $n) : uint32
+{
+    if ($left == 0) {
+        return $n;
+    }
+    if ($left > $s->size) {
+        return $n;
+    }
+    return worthFrom($s, $left - 1, $n * 10 + (($s->byte($s->size - $left) - 48) as uint32));
+}

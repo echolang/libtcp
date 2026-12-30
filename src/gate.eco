@@ -33,6 +33,43 @@ internal struct Exit
 }
 
 /**
+ * The word with one more call inside.
+ */
+#[inline]
+internal function gateEntered(int32 $word) : int32
+{
+    return $word + 1;
+}
+
+/**
+ * How a call left, from the word as it was while the call was still counted in.
+ */
+#[inline]
+internal function gateExit(int32 $was) : Exit
+{
+    bool $closed = ($was & GATE_CLOSED) != 0;
+    return Exit($closed, $closed && ($was & GATE_USERS) == 1);
+}
+
+/**
+ * The word marked closed, with the closer counted in.
+ */
+#[inline]
+internal function gateShut(int32 $word) : int32
+{
+    return ($word | GATE_CLOSED) + 1;
+}
+
+/**
+ * Whether the handle is open with no call inside.
+ */
+#[inline]
+internal function gateIdle(int32 $word) : bool
+{
+    return ($word & (GATE_CLOSED | GATE_USERS)) == 0;
+}
+
+/**
  * Who is inside a call on a handle, and what state it is in, in one atomic word. A call enters
  * before it touches the handle and leaves after it. `shut` marks the word closed and counts the
  * closer in too, so the handle cannot be released under it while it wakes the others.
@@ -56,7 +93,7 @@ internal struct Gate
             if (($w & GATE_CLOSED) != 0) {
                 return false;
             }
-            if ($this->word->compare_exchange($w, $w + 1)) {
+            if ($this->word->compare_exchange($w, gateEntered($w))) {
                 return true;
             }
         }
@@ -70,9 +107,7 @@ internal struct Gate
      */
     public function leave() : Exit
     {
-        int32 $was = $this->word->sub(1);
-        bool $closed = ($was & GATE_CLOSED) != 0;
-        return Exit($closed, $closed && ($was & GATE_USERS) == 1);
+        return gateExit($this->word->sub(1));
     }
 
     /**
@@ -95,7 +130,7 @@ internal struct Gate
             if (($w & GATE_CLOSED) != 0) {
                 return -1;
             }
-            if ($this->word->compare_exchange($w, ($w | GATE_CLOSED) + 1)) {
+            if ($this->word->compare_exchange($w, gateShut($w))) {
                 return $w & GATE_USERS;
             }
         }
@@ -110,7 +145,7 @@ internal struct Gate
     {
         while (true) {
             int32 $w = $this->word->load();
-            if (($w & (GATE_CLOSED | GATE_USERS)) != 0) {
+            if (!gateIdle($w)) {
                 return false;
             }
             if ($this->word->compare_exchange($w, $w | GATE_CLOSED)) {

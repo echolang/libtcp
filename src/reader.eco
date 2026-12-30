@@ -9,10 +9,13 @@
 namespace tcp;
 
 // one read takes at most this much off the source
-internal const usize READ_CHUNK = 65536;
+internal const usize READ_CHUNK = 64 * 1024;
 
 // a read into the rest of a long message takes up to this much at once
-internal const usize READ_BIG = 1048576;
+internal const usize READ_BIG = 1024 * 1024;
+
+// the longest message a reader holds unless told otherwise
+internal const usize READER_MAX = 1024 * 1024;
 
 public class Reader
 {
@@ -30,7 +33,7 @@ public class Reader
     // the peer closed: what is buffered is all that will come
     private bool $ended;
 
-    public constructor(max: usize $max = 1048576)
+    public constructor(max: usize $max = READER_MAX)
     {
         $this->max = $max;
         $this->pending = '';
@@ -447,14 +450,21 @@ public class Reader
      */
     private const function readSize(usize $need) : usize
     {
-        usize $have = $this->buffered();
-        if ($need <= $have + READ_CHUNK) {
-            return READ_CHUNK;
-        }
-        usize $missing = $need - $have;
-        if ($missing > READ_BIG) {
-            return READ_BIG;
-        }
-        return $missing;
+        return readSizeFor($need, $this->buffered());
     }
+}
+
+/**
+ * How much to read for a message of `$need` bytes with `$have` of them buffered.
+ */
+internal function readSizeFor(usize $need, usize $have) : usize
+{
+    if ($need <= $have || $need - $have <= READ_CHUNK) {
+        return READ_CHUNK;
+    }
+    usize $missing = $need - $have;
+    if ($missing > READ_BIG) {
+        return READ_BIG;
+    }
+    return $missing;
 }

@@ -301,6 +301,18 @@ test decode_connection_close_is_not_reusable
     assert($kept->done && $kept->reusable);
 }
 
+test decode_a_framing_in_doubt_is_not_reusable
+{
+    // chunked wins over the length, but whatever sits in between may have gone by the length
+    Decoded $both = decodeEvery("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\nNEXT");
+    assert($both->failure == 'ok' && $both->body == 'ok' && $both->done);
+    assert(!$both->reusable, 'a Transfer-Encoding beside a Content-Length');
+
+    Decoded $old = decodeEvery("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n");
+    assert($old->body == 'ok' && $old->done);
+    assert(!$old->reusable, 'HTTP/1.0 has no Transfer-Encoding');
+}
+
 test decode_conflicting_lengths_are_malformed
 {
     assert(decode("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!", 0)->failure == 'malformed');

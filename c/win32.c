@@ -82,6 +82,12 @@ _invalid_parameter_handler __cdecl _set_thread_local_invalid_parameter_handler(_
 /* the most one send hands Winsock: see tcp_sendv */
 #define SEND_CHUNK (64 * 1024)
 
+/* the longest tcp_wait stays in one WSAPoll, so the most a close waits for it */
+#define WAIT_SLICE_MS 50
+
+/* locks tcp_read_file spreads files over: a power of two */
+#define FILE_LOCKS 64
+
 /*
  * The wepoll API (c/wepoll/wepoll.c), declared here with this file's
  * HANDLE and SOCKET so windows.h and wepoll.h never have to meet. The
@@ -118,6 +124,9 @@ int epoll_wait(HANDLE ephnd, struct wep_event *events, int maxevents, int timeou
 
 static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 static int g_startup;
+
+/* all zeros is SRWLOCK_INIT */
+static SRWLOCK g_file_locks[FILE_LOCKS];
 
 /* each thread's overlapped event, closed by the fiber-local destructor when the thread ends */
 static DWORD g_event_slot = FLS_OUT_OF_INDEXES;
@@ -422,7 +431,7 @@ static int32_t lookup(const char *host, int32_t port, int flags, tcp_addr *out, 
     int32_t n = 0;
     int rc;
 
-    if (host == NULL || host[0] == '\0' || port < 0 || port > 65535 || out == NULL || max <= 0) {
+    if (host == NULL || host[0] == '\0' || port < 0 || port > UINT16_MAX || out == NULL || max <= 0) {
         return (int32_t)fail_as(err, TCP_K_INVALID, WSAEINVAL);
     }
 
@@ -1208,33 +1217,97 @@ static void ignore_invalid(const wchar_t *expr, const wchar_t *func, const wchar
     (void)reserved;
 }
 
-/* a positional read. it moves the file's own position on Windows, which nothing here reads by */
+/* the handle under a C runtime descriptor, INVALID_HANDLE_VALUE when it is not open */
+static HANDLE file_handle(int32_t file)
+{
+    _invalid_parameter_handler old = _set_thread_local_invalid_parameter_handler(ignore_invalid);
+    HANDLE h = (HANDLE)_get_osfhandle((int)file);
+
+    _set_thread_local_invalid_parameter_handler(old);
+    return h;
+}
+
+int64_t tcp_file_left(int32_t file, int64_t offset)
+{
+    HANDLE h = file_handle(file);
+    LARGE_INTEGER size;
+
+    if (offset < 0 || h == INVALID_HANDLE_VALUE || !GetFileSizeEx(h, &size) || size.QuadPart <= offset) {
+        return 0;
+    }
+
+    return (int64_t)size.QuadPart - offset;
+}
+
+/*
+ * A positional read. ReadFile moves the file's own position even when given an offset, so it is
+ * put back. The lock keeps two reads of one file from putting back each other's; Windows runs
+ * them one at a time anyway. The caller's own read of the file on another thread is not under it.
+ */
 int64_t tcp_read_file(int32_t file, int64_t offset, uint8_t *buf, int64_t len, tcp_err *err)
 {
-    _invalid_parameter_handler old;
+    LARGE_INTEGER zero;
+    LARGE_INTEGER was;
     OVERLAPPED ov;
+    SRWLOCK *lock;
+    HANDLE event;
     HANDLE h;
     DWORD got = 0;
+    BOOL placed;
+    int code = 0;
 
     if (offset < 0 || len < 0) {
         return fail_as(err, TCP_K_INVALID, WSAEINVAL);
     }
 
-    old = _set_thread_local_invalid_parameter_handler(ignore_invalid);
-    h = (HANDLE)_get_osfhandle((int)file);
-    _set_thread_local_invalid_parameter_handler(old);
+    h = file_handle(file);
     if (h == INVALID_HANDLE_VALUE) {
         return fail(err, ERROR_INVALID_HANDLE);
+    }
+
+    /* the event's slot is made with Winsock, and a file may be read before any socket is */
+    if (ready(err) != 0) {
+        return TCP_ERR;
+    }
+
+    event = thread_event();
+    if (event == NULL) {
+        return fail(err, (int)GetLastError());
     }
 
     memset(&ov, 0, sizeof ov);
     ov.Offset = (DWORD)((uint64_t)offset & 0xffffffffULL);
     ov.OffsetHigh = (DWORD)((uint64_t)offset >> 32);
+    /* the low bit keeps the completion off a port the file may be bound to: ov is gone by then */
+    ov.hEvent = (HANDLE)((ULONG_PTR)event | 1);
 
+    zero.QuadPart = 0;
+    lock = &g_file_locks[((uintptr_t)h >> 2) & (FILE_LOCKS - 1)];
+    AcquireSRWLockExclusive(lock);
+
+    /* a file without a position (a pipe) has none to put back */
+    placed = SetFilePointerEx(h, zero, &was, FILE_CURRENT);
     if (!ReadFile(h, buf, (DWORD)(len > INT_MAX ? INT_MAX : len), &got, &ov)) {
-        int code = (int)GetLastError();
+        code = (int)GetLastError();
 
-        return code == ERROR_HANDLE_EOF ? 0 : fail(err, code);
+        /* a file opened for overlapped I/O: buf and ov are the kernel's until the read is over */
+        if (code == ERROR_IO_PENDING) {
+            code = GetOverlappedResult(h, &ov, &got, TRUE) ? 0 : (int)GetLastError();
+        }
+
+        if (code != 0) {
+            got = 0;
+        }
+    }
+
+    if (placed && !SetFilePointerEx(h, was, NULL, FILE_BEGIN) && (code == 0 || code == ERROR_HANDLE_EOF)) {
+        code = (int)GetLastError();
+    }
+
+    ReleaseSRWLockExclusive(lock);
+
+    if (code != 0 && code != ERROR_HANDLE_EOF) {
+        return fail(err, code);
     }
 
     return (int64_t)got;
@@ -1275,20 +1348,33 @@ int64_t tcp_send_file(int64_t h, int32_t file, int64_t offset, int64_t count, tc
     return got;
 }
 
-/* WSAPoll, not select: a connected socket has none of its connect trouble, and select has two threads waiting on one socket starve each other */
+/*
+ * WSAPoll, not select: a connected socket has none of its connect trouble, and select has two
+ * threads waiting on one socket starve each other. CancelIoEx does not reach a WSAPoll, and
+ * nothing promises that one ends on this side's own shutdown, so a long wait hands back
+ * TCP_AGAIN every slice for the caller to see a close.
+ */
 int32_t tcp_wait(int64_t h, int32_t interest, int32_t timeout_ms, tcp_err *err)
 {
     int64_t deadline = deadline_of(timeout_ms);
     WSAPOLLFD p;
+    int left;
+    int cut;
     int rc;
 
     for (;;) {
+        left = left_ms(deadline);
+        cut = left < 0 || left > WAIT_SLICE_MS;
         p.fd = (SOCKET)h;
         p.events = (SHORT)((interest & TCP_EV_READ ? POLLRDNORM : 0) | (interest & TCP_EV_WRITE ? POLLWRNORM : 0));
         p.revents = 0;
-        rc = WSAPoll(&p, 1, left_ms(deadline));
-        if (rc >= 0) {
-            return rc > 0;
+        rc = WSAPoll(&p, 1, cut ? WAIT_SLICE_MS : left);
+        if (rc > 0) {
+            return 1;
+        }
+
+        if (rc == 0) {
+            return cut ? TCP_AGAIN : 0;
         }
 
         if (WSAGetLastError() != WSAEINTR) {
@@ -1328,7 +1414,7 @@ void tcp_close(int64_t h)
 
 int32_t tcp_set_option(int64_t h, int32_t opt, int64_t value, tcp_err *err)
 {
-    int v = value > 0x7fffffff ? 0x7fffffff : value < 0 ? 0 : (int)value;
+    int v = value > INT32_MAX ? INT32_MAX : value < 0 ? 0 : (int)value;
     int rc;
 
     switch (opt) {

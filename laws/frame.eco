@@ -1,0 +1,17 @@
+/**
+ * Laws for the frame encoding: a prefix announces the size it was made from, a size that does
+ * not fit is refused rather than cut, and a frame is its prefix and then the body, untouched.
+ */
+
+namespace tcp::frame;
+
+law header::announces(uint32 $n) => header($n)->size() == HEADER && length(header($n)) == ($n as uint64);
+
+// cut to 32 bits the size stays itself, exactly when `fits` says so
+law fits::uncut(uint64 $n) => fits($n) <==> (($n as uint32) as uint64) == $n;
+
+law encode::frames(string $body)
+    => match (encode($body)) {
+        .ok($out) => $out->size() == HEADER + $body->size() && length($out) == ($body->size() as uint64) && $out->sub(HEADER, $body->size()) == $body,
+        .error($e) => !fits($body->size() as uint64),
+    };

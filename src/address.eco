@@ -6,6 +6,9 @@
 
 namespace tcp;
 
+// the most bytes an IP address comes to as text: a whole IPv6 one, its scope and the NUL
+internal const int32 HOST_TEXT_MAX = 64;
+
 public enum Family
 {
     case v4;
@@ -43,7 +46,7 @@ public struct Address
         $this->bytes = $a->bytes;
         string $p = '';
         usize $i = 0;
-        while ($i < 108 && $a->path[$i] != 0) {
+        while ($i < TCP_PATH_SIZE && $a->path[$i] != 0) {
             $p->push($a->path[$i]);
             $i = $i + 1;
         }
@@ -141,7 +144,7 @@ public struct Address
         bool $bracketed = $text->starts('[');
         if ($bracketed) {
             usize $close = $text->find(']');
-            if ($close == $text->size() || $close + 1 == $text->size() || $text->byte($close + 1) != 58) {
+            if ($close == $text->size() || $close + 1 == $text->size() || $text->byte($close + 1) != COLON) {
                 return .error(.invalid("no port in {$text}: write [host]:port"));
             }
             $host = $text->sub(1, $close - 1);
@@ -191,8 +194,8 @@ public struct Address
         }
         tcp_addr $raw = $this->raw();
         string $text = '';
-        $text->reserve(64);
-        int32 $n = tcp_addr_text(&$raw, $text->spare(), 64);
+        $text->reserve(HOST_TEXT_MAX as usize);
+        int32 $n = tcp_addr_text(&$raw, $text->spare(), HOST_TEXT_MAX);
         if ($n > 0) {
             $text->commit($n as usize);
         }
@@ -208,7 +211,7 @@ public struct Address
         $raw->bytes = $this->bytes;
         // a path that does not fit is cut, and refused before it gets here (`unixPath`)
         usize $i = 0;
-        while ($i < $this->path->size() && $i < 107) {
+        while ($i < $this->path->size() && $i < TCP_PATH_SIZE - 1) {
             $raw->path[$i] = $this->path->byte($i);
             $i = $i + 1;
         }
@@ -298,7 +301,7 @@ internal function plainNumeric(const string& $ip) : bool
     usize $tail = 0;
     usize $i = 0;
     while ($i < $end) {
-        if ($ip->byte($i) == 58) {
+        if ($ip->byte($i) == COLON) {
             $tail = $i + 1;
         }
         $i = $i + 1;
@@ -316,13 +319,13 @@ internal function plainNumeric(const string& $ip) : bool
 internal function endsInNumber(const string& $host) : bool
 {
     usize $end = $host->size();
-    if ($end > 0 && $host->byte($end - 1) == 46) {
+    if ($end > 0 && $host->byte($end - 1) == DOT) {
         $end = $end - 1;
     }
     usize $start = 0;
     usize $i = 0;
     while ($i < $end) {
-        if ($host->byte($i) == 46) {
+        if ($host->byte($i) == DOT) {
             $start = $i + 1;
         }
         $i = $i + 1;
@@ -331,15 +334,15 @@ internal function endsInNumber(const string& $host) : bool
         return false;
     }
 
-    bool $hex = $end - $start >= 2 && $host->byte($start) == 48 && ($host->byte($start + 1) == 120 || $host->byte($start + 1) == 88);
+    bool $hex = $end - $start >= 2 && $host->byte($start) == DIGIT_0 && ($host->byte($start + 1) == LOWER_X || $host->byte($start + 1) == UPPER_X);
     usize $at = $start;
     if ($hex) {
         $at = $start + 2;
     }
     while ($at < $end) {
         uint8 $b = $host->byte($at);
-        bool $digit = $b >= 48 && $b <= 57;
-        bool $hexLetter = ($b >= 97 && $b <= 102) || ($b >= 65 && $b <= 70);
+        bool $digit = $b >= DIGIT_0 && $b <= DIGIT_9;
+        bool $hexLetter = ($b >= LOWER_A && $b <= LOWER_F) || ($b >= UPPER_A && $b <= UPPER_F);
         if (!$digit && !($hex && $hexLetter)) {
             return false;
         }
@@ -358,8 +361,11 @@ internal function dottedQuad(const string& $text) : bool
     uint32 $value = 0;
     usize $i = 0;
     while ($i <= $text->size()) {
-        if ($i == $text->size() || $text->byte($i) == 46) {
-            if ($digits == 0 || $value > 255) {
+        law::invariant($i <= $text->size() + 1 && $digits <= 3 && $parts <= 4);
+        law::invariant($parts * 2 + $digits <= $i && $i <= $parts * 4 + $digits);
+        law::invariant($i <= $text->size() || $digits == 0);
+        if ($i == $text->size() || $text->byte($i) == DOT) {
+            if ($digits == 0 || $value > (std::math::MAX_UINT8 as uint32) || $parts == 4) {
                 return false;
             }
             $parts = $parts + 1;
@@ -367,13 +373,13 @@ internal function dottedQuad(const string& $text) : bool
             $value = 0;
         } else {
             uint8 $b = $text->byte($i);
-            if ($b < 48 || $b > 57 || $digits == 3) {
+            if ($b < DIGIT_0 || $b > DIGIT_9 || $digits == 3) {
                 return false;
             }
             if ($digits == 1 && $value == 0) {
                 return false;
             }
-            $value = $value * 10 + (($b - 48) as uint32);
+            $value = $value * 10 + (($b - DIGIT_0) as uint32);
             $digits = $digits + 1;
         }
         $i = $i + 1;
@@ -390,17 +396,20 @@ internal function portOf(const string& $digits) : uint16?
     if ($digits->empty() || $digits->size() > 5) {
         return $none;
     }
+    usize $size = $digits->size();
     uint32 $n = 0;
     usize $i = 0;
-    while ($i < $digits->size()) {
-        uint8 $b = $digits->byte($i);
-        if ($b < 48 || $b > 57) {
-            return $none;
-        }
-        $n = $n * 10 + (($b - 48) as uint32);
+    while ($i < $size && $digits->byte($i) >= DIGIT_0 && $digits->byte($i) <= DIGIT_9) {
+        law::invariant($i <= $size);
+        law::invariant(digitsFrom($digits, $size) == digitsFrom($digits, $size - $i)
+            && worthFrom($digits, $size, 0) == worthFrom($digits, $size - $i, $n));
+        $n = $n * 10 + (($digits->byte($i) - DIGIT_0) as uint32);
         $i = $i + 1;
     }
-    if ($n > 65535) {
+    if ($i < $size) {
+        return $none;
+    }
+    if ($n > (std::math::MAX_UINT16 as uint32)) {
         return $none;
     }
     uint16? $port = $n as uint16;

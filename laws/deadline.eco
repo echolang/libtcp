@@ -1,0 +1,22 @@
+/**
+ * Laws for the milliseconds a deadline hands to C: never the -1 that waits forever, 0 only when
+ * no time is left (a loop would spin on it), and never short of the deadline.
+ */
+
+namespace tcp;
+
+law waitMs::never_forever(int64 $secs, int32 $nanos) where $secs >= 0, $nanos >= 0, $nanos < 1000000000 => waitMs($secs, $nanos) >= 0;
+
+law waitMs::zero_is_passed(int64 $secs, int32 $nanos) where $secs >= 0, $nanos >= 0, $nanos < 1000000000
+    => waitMs($secs, $nanos) == 0 <==> $secs == 0 && $nanos == 0;
+
+// up to the cap the wait is the time left, the part under a second rounded up ...
+law waitMs::exact(int64 $secs, int32 $nanos) where $secs >= 0, $nanos >= 0, $nanos < 1000000000, $secs < 2147483
+    => (waitMs($secs, $nanos) as int64) == $secs * 1000 + (roundUpMs($nanos) as int64);
+
+// ... and past it, the longest wait C takes, or within a second of it
+law waitMs::capped(int64 $secs, int32 $nanos) where $secs >= 0, $nanos >= 0, $nanos < 1000000000, $secs >= 2147483 => waitMs($secs, $nanos) >= 2147483000;
+
+// never short, and less than a millisecond long
+law roundUpMs::near(int32 $nanos) where $nanos >= 0, $nanos < 1000000000
+    => roundUpMs($nanos) * 1000000 >= $nanos && roundUpMs($nanos) * 1000000 - 1000000 < $nanos;

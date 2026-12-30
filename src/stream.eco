@@ -412,16 +412,25 @@ public class Stream : Source, Sink, Pollable, Link
 
     /**
      * Wait until the socket is ready for `$want`, or the peer is gone: false when the deadline
-     * passed first.
+     * passed first. A direction this side shut fails at once, as the call itself would; `.both`
+     * waits for the one still open.
      */
     public function wait(Interest $want, Deadline $by) : result<bool, Error>
     {
+        Interest $open = guard $this->waitable($want) else ($e) {
+            return .error($e);
+        }
         if (!$this->gate->enter()) {
             return .error(.closed);
         }
 
         tcp_err $err = tcp_err();
-        int32 $rc = tcp_wait($this->fd, $want->wire(), $by->ms(), &$err);
+        int32 $again = TCP_AGAIN as int32;
+        int32 $rc = tcp_wait($this->fd, $open->wire(), $by->ms(), &$err);
+        // Windows hands the wait back now and then, as a close may not wake it there
+        while ($rc == $again && !$this->gate->has(GATE_CLOSED)) {
+            $rc = tcp_wait($this->fd, $open->wire(), $by->ms(), &$err);
+        }
         bool $closed = $this->leave();
 
         if ($closed || $rc < 0) {
@@ -522,7 +531,7 @@ public class Stream : Source, Sink, Pollable, Link
         string $drop = '';
         while (true) {
             $drop->clear();
-            result<usize?, Error> $got = $this->receive($drop, 65536, $by);
+            result<usize?, Error> $got = $this->receive($drop, READ_CHUNK, $by);
             if (!$got->has_value()) {
                 // the end of the stream, or a reset: either way the peer is done
                 $this->close();
@@ -695,6 +704,30 @@ public class Stream : Source, Sink, Pollable, Link
             return .error(outcome(.option, TCP_ERR, $err, $closed));
         }
         return .ok;
+    }
+
+    /**
+     * What of `$want` a wait can still wait for: the failure of the call itself when nothing is.
+     */
+    private function waitable(Interest $want) : result<Interest, Error>
+    {
+        bool $read = !$this->gate->has(GATE_CLOSED | GATE_READ_SHUT);
+        if ($want == Interest::read) {
+            if (!$read) {
+                return .error(.closed);
+            }
+            return .ok($want);
+        }
+        guard $this->writable() else ($e) {
+            if ($want == Interest::both && $read) {
+                return .ok(Interest::read);
+            }
+            return .error($e);
+        }
+        if ($want == Interest::both && !$read) {
+            return .ok(Interest::write);
+        }
+        return .ok($want);
     }
 
     private function writable() : status<Error>

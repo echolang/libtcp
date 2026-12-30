@@ -102,19 +102,7 @@ public struct Deadline
         }
 
         time::duration $left = guard $rest;
-        if ($left->as_secs() >= 2147484) {
-            return 2147483647;
-        }
-        int64 $ms = $left->as_millis() as int64;
-        if (time::duration::millis($ms) < $left) {
-            $ms = $ms + 1;
-        }
-
-        if ($ms > 2147483647) {
-            return 2147483647;
-        }
-
-        return $ms as int32;
+        return waitMs($left->as_secs(), $left->subsec_nanos());
     }
 
     /**
@@ -134,4 +122,35 @@ public struct Deadline
 
         return Deadline(at: $mine);
     }
+}
+
+// the longest wait a C call takes, about 25 days
+internal const int32 LONGEST_WAIT_MS = std::math::MAX_INT32;
+
+internal const int64 MS_PER_SEC = 1000;
+internal const int32 NANOS_PER_MS = 1000000;
+
+/**
+ * `$secs` and `$nanos` in whole milliseconds, rounded up, and at most the largest `int32`. Neither
+ * is negative, and `$nanos` is less than a second. Two numbers, so that a law can read it.
+ */
+internal function waitMs(int64 $secs, int32 $nanos) : int32
+{
+    if ($secs > (LONGEST_WAIT_MS as int64) / MS_PER_SEC) {
+        return LONGEST_WAIT_MS;
+    }
+    int64 $ms = $secs * MS_PER_SEC + (roundUpMs($nanos) as int64);
+    if ($ms > (LONGEST_WAIT_MS as int64)) {
+        return LONGEST_WAIT_MS;
+    }
+
+    return $ms as int32;
+}
+
+/**
+ * Less than a second of nanoseconds in milliseconds, rounded up.
+ */
+internal function roundUpMs(int32 $nanos) : int32
+{
+    return ($nanos + NANOS_PER_MS - 1) / NANOS_PER_MS;
 }

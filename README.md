@@ -422,7 +422,7 @@ if ($a != null) {
         die("{$e}");
     }
 }
-if ($dec->done() && $dec->reusable()) {
+if ($dec->done() && $dec->reusable() && $in->buffered() == 0) {
     // the next request may go on this connection
 }
 ```
@@ -431,7 +431,9 @@ if ($dec->done() && $dec->reusable()) {
 
 The answer to a HEAD, a 1xx, a 204, a 304, a `101` and a 2xx to a CONNECT have no body. After a `101` the bytes in the reader are the new protocol's, and after a 2xx to a CONNECT they are the tunnel's: neither connection is `reusable`. `eof` ends a body that runs to the close, and is `.truncated` for a head or a body by length or chunks that stopped short. Lengths that disagree are `.malformed`.
 
-Nothing past the answer is consumed: the reader keeps it for the next one. `reusable` is true once the answer is done, did not run to the close, was not a `101`, and the peer did not say `Connection: close` (an HTTP/1.0 peer has to say `keep-alive`). One decoder per request.
+Nothing past the answer is consumed: the reader keeps it for the next one. `reusable` is true once the answer is done, did not run to the close, was not a `101`, and the peer did not say `Connection: close` (an HTTP/1.0 peer has to say `keep-alive`). An answer with both a `Transfer-Encoding` and a `Content-Length`, or a `Transfer-Encoding` from an HTTP/1.0 peer, is decoded but not `reusable`: something in between may see it end elsewhere. One decoder per request.
+
+`reusable` does not look at the reader. Unless you pipeline, bytes left in it after the answer were never asked for, and the next request would take them for its own answer. Close the connection then, and also when an idle one turns readable.
 
 ## Wire
 
@@ -479,8 +481,11 @@ An `Acceptor` makes a `Link` of an accepted `Stream`: `wrap` is where a TLS serv
 
 ```bash
 echoc test
+echoc prove
 echoc run -m examples/reactor
 ```
+
+`echoc prove` checks the laws in `laws/`: facts that hold for every input, not only the ones a test picked. They cover the parts that are plain computation: wire integers read back as written, a frame never announces a cut length, nothing that passes as a token, a target or a field value holds a CR, LF or NUL, a port never wraps, a deadline never becomes a wait forever or a spin, and the gate's bits never run into each other. Sockets, pollers and what threads do to each other are the tests' job.
 
 The example is a frame echo server on one thread: a `Poller`, `frame::Reader::pull`, an `Outbox`. It runs for a couple of seconds, then the main thread stops it with `Poller::wake`.
 

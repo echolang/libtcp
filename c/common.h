@@ -60,8 +60,8 @@ static int left_ms(int64_t deadline)
         return 0;
     }
 
-    if (left > 0x7fffffff) {
-        return 0x7fffffff;
+    if (left > INT32_MAX) {
+        return INT32_MAX;
     }
 
     return (int)left;

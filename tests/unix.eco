@@ -13,10 +13,9 @@ internal function sockPath(const string& $tag) : string
 {
     string $dir = std::env::tmp()->string();
     // Windows names its temp directory in TEMP; TMPDIR is a POSIX habit
-    string::view? $win = std::env::var('TEMP');
-    if ($win != null) {
-        string::view $w = guard $win;
-        $dir = string::from($w);
+    string $win = string::from(std::env::var('TEMP', ''));
+    if (!$win->empty()) {
+        $dir = $win;
     }
     int32 $pid = std::env::pid();
     // join borrows its parts: a temporary built in the call would be gone before it is read
@@ -31,10 +30,9 @@ internal function sockPath(const string& $tag) : string
 internal function present(const string& $path) : bool
 {
     string $dir = std::env::tmp()->string();
-    string::view? $win = std::env::var('TEMP');
-    if ($win != null) {
-        string::view $w = guard $win;
-        $dir = string::from($w);
+    string $win = string::from(std::env::var('TEMP', ''));
+    if (!$win->empty()) {
+        $dir = $win;
     }
     std::fs::dir $d = guard std::fs::opendir($dir) else ($e) {
         die("opendir {$dir}: {$e}");

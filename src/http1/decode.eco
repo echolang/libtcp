@@ -46,7 +46,8 @@ public struct Decoder
     // body bytes (by length) or bytes of the current chunk still to come
     private uint64 $left;
     // the connection carries nothing after this answer: `Connection: close`, an HTTP/1.0 peer
-    // that did not ask to keep it, a body to the close, a switch of protocols, or a tunnel
+    // that did not ask to keep it, a body to the close, a switch of protocols, a tunnel, or a
+    // framing others may read differently
     private bool $last;
     private usize $trailerBytes;
 
@@ -106,7 +107,10 @@ public struct Decoder
                 $f = .none;
             }
             bool $old = $raw->starts('HTTP/1.0 ');
-            $this->last = $a->has('Connection', 'close') || ($old && !$a->has('Connection', 'keep-alive')) || $a->status == 101 || $tunneled;
+            // a Transfer-Encoding beside a Content-Length, or from HTTP/1.0, which has none: a proxy in
+            // between may see this answer end elsewhere, so nothing may follow it (RFC 9112 6.1, 6.3)
+            bool $unsure = $a->field('Transfer-Encoding') != null && ($old || $a->field('Content-Length') != null);
+            $this->last = $a->has('Connection', 'close') || ($old && !$a->has('Connection', 'keep-alive')) || $a->status == 101 || $tunneled || $unsure;
             $this->framing = $f;
             $this->answer = $a;
             $this->stage = match ($f) {
@@ -183,7 +187,7 @@ public struct Decoder
                 if ($in->buffered() < 2) {
                     break;
                 }
-                if ($in->byte(0) != 13 || $in->byte(1) != 10) {
+                if ($in->byte(0) != CARRIAGE_RETURN || $in->byte(1) != LINE_FEED) {
                     return .error(.malformed('a chunk does not end in CRLF'));
                 }
                 $in->skip(2);
@@ -264,8 +268,13 @@ public struct Decoder
     /**
      * True when the connection can carry the next request: the answer is done, its body did not
      * run to the close, it was not a `101` or a 2xx to a CONNECT, and the peer did not say
-     * `Connection: close` (an HTTP/1.0 peer has to say `keep-alive`). Bytes still in the reader
-     * belong to the next answer.
+     * `Connection: close` (an HTTP/1.0 peer has to say `keep-alive`). An answer with both a
+     * `Transfer-Encoding` and a `Content-Length`, or a `Transfer-Encoding` from an HTTP/1.0
+     * peer, is not: its end is in doubt.
+     *
+     * Bytes still in the reader belong to the next answer. With no other request outstanding
+     * there is none, so close the connection when `buffered()` is not 0: the bytes would be
+     * taken for the answer to whatever is asked next.
      */
     public const function reusable() : bool
     {

@@ -45,7 +45,7 @@ public struct Answer
     {
         string? $none = null;
         foreach ($this->fields as const &$f) {
-            if (str::iequals($f->name, $name)) {
+            if ($f->name->size() == $name->size() && str::iequals($f->name, $name)) {
                 string? $found = $f->value;
                 return $found;
             }
@@ -142,6 +142,11 @@ public struct Answer
     }
 }
 
+// a status line, `HTTP/1.1 200 OK`: where its code starts and ends, and where the reason starts
+internal const usize CODE_AT = 9;
+internal const usize CODE_END = 12;
+internal const usize REASON_AT = 13;
+
 /**
  * The head of an answer, as the bytes before the blank line: `HTTP/1.1 101 Switching
  * Protocols`, then a field per line. HTTP/1.0 is read too. A line folded onto the one before,
@@ -155,11 +160,11 @@ public function parse(const string& $head) : result<Answer, Error>
     }
 
     string $line = $lines[0];
-    if ($line->size() < 12 || !($line->starts('HTTP/1.1 ') || $line->starts('HTTP/1.0 '))) {
+    if ($line->size() < CODE_END || !($line->starts('HTTP/1.1 ') || $line->starts('HTTP/1.0 '))) {
         return .error(.malformed('the status line does not start with HTTP/1.x and a code'));
     }
-    string $code = $line->sub(9, 3)->clone();
-    if (!decimal($code) || ($line->size() > 12 && $line->byte(12) != 32)) {
+    string $code = $line->sub(CODE_AT, CODE_END - CODE_AT)->clone();
+    if (!decimal($code) || ($line->size() > CODE_END && $line->byte(CODE_END) != SPACE)) {
         return .error(.malformed('the status is not three digits'));
     }
     if (!plain($line)) {
@@ -172,8 +177,8 @@ public function parse(const string& $head) : result<Answer, Error>
     }
 
     string $reason = '';
-    if ($line->size() > 13) {
-        $reason = $line->sub(13, $line->size() - 13)->clone();
+    if ($line->size() > REASON_AT) {
+        $reason = $line->sub(REASON_AT, $line->size() - REASON_AT)->clone();
     }
 
     array<Field> $fields = array<Field>();
@@ -183,7 +188,7 @@ public function parse(const string& $head) : result<Answer, Error>
             continue;
         }
         uint8 $first = $l->byte(0);
-        if ($first == 32 || $first == 9) {
+        if ($first == SPACE || $first == TAB) {
             return .error(.malformed('a folded field line'));
         }
         if (!plain($l)) {
@@ -427,16 +432,31 @@ internal function lineEnd(tcp::Reader $in) : result<usize?, Error>
  */
 internal function decimal(const string& $s) : bool
 {
-    if ($s->empty()) {
-        return false;
+    return !$s->empty() && decimalEnd($s) == $s->size();
+}
+
+/**
+ * Where the first byte of `$s` that is no `digitByte` is, or its size when there is none.
+ */
+internal function decimalEnd(const string& $s) : usize
+{
+    usize $n = $s->size();
+    usize $i = 0;
+    while ($i < $n && digitByte($s->byte($i))) {
+        law::invariant($i <= $n);
+        law::invariant(decimalAll($s->sub(0, $i)));
+        $i = $i + 1;
     }
-    foreach (0 .. $s->size() as $i) {
-        uint8 $c = $s->byte($i);
-        if ($c < 48 || $c > 57) {
-            return false;
-        }
-    }
-    return true;
+    return $i;
+}
+
+/**
+ * An ASCII digit.
+ */
+#[inline]
+internal function digitByte(uint8 $c) : bool
+{
+    return $c >= DIGIT_0 && $c <= DIGIT_9;
 }
 
 /**
@@ -449,5 +469,7 @@ internal function hex(const string& $s) : uint64?
         return $none;
     }
     // str::uint reads hex behind a 0x and refuses a sign, a space or a second prefix
-    return str::uint("0x{$s}");
+    string $text = '0x';
+    $text->append($s);
+    return str::uint($text);
 }

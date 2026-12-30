@@ -222,17 +222,23 @@ int64_t tcp_try_sendv(int64_t h, const uint8_t *a, int64_t alen, const uint8_t *
  * waiting, copied by the kernel where it can. The file's own position is not
  * used. Bytes sent (may be fewer than count), 0 when the file ended at
  * offset, TCP_AGAIN, TCP_UNSUPPORTED, or TCP_ERR. file is a C runtime
- * descriptor, on Windows too.
+ * descriptor, on Windows too. There the position moves during the call and is
+ * put back, so no other thread may read the file by its position meanwhile.
  */
 int64_t tcp_send_file(int64_t h, int32_t file, int64_t offset, int64_t count, tcp_err *err);
 
-/* up to len bytes of file from offset into buf: how many, 0 at its end, or TCP_ERR */
+/* up to len bytes of file from offset into buf: how many, 0 at its end, or TCP_ERR. The position as in tcp_send_file */
 int64_t tcp_read_file(int32_t file, int64_t offset, uint8_t *buf, int64_t len, tcp_err *err);
+
+/* how many bytes file has from offset on, by its size: 0 past its end, and when it has no size (a pipe, a device) */
+int64_t tcp_file_left(int32_t file, int64_t offset);
 
 /*
  * Wait until h is ready for interest (TCP_EV_READ and/or TCP_EV_WRITE), or
  * has hung up or failed, so the next call on it says how: 1, 0 when
- * timeout_ms passed first, or TCP_ERR.
+ * timeout_ms passed first, or TCP_ERR. TCP_AGAIN, on Windows, before the time
+ * is up: a tcp_cancel may not wake the wait there, so the caller looks whether
+ * it closed h, and calls again with the time left.
  */
 int32_t tcp_wait(int64_t h, int32_t interest, int32_t timeout_ms, tcp_err *err);
 

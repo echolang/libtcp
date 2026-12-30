@@ -68,7 +68,7 @@ public interface Link
 
     /**
      * Wait until a call for `$want` may get somewhere, or the peer is gone, which the next call
-     * says: false when the deadline passed first.
+     * says: false when the deadline passed first. `.closed` when this side shut `$want` already.
      */
     function wait(Interest $want, Deadline $by) : result<bool, Error>;
 
@@ -138,15 +138,29 @@ public interface Acceptor
 
 /**
  * Append at most `$most` bytes of the open file `$file` from `$offset` onto `$into`, not using the
- * file's own position: how many, 0 at its end.
+ * file's own position: how many, 0 at its end. Fewer than `$most` does not mean the end: call
+ * again from where it stopped. On Windows the position moves during
+ * the call and is put back: no other thread may read the file by its position meanwhile, and the
+ * same goes for `Link::trySendFile`.
  */
 public function readFileAt(int32 $file, uint64 $offset, usize $most, string& $into) : result<usize, Error>
 {
-    if ($into->room() < $most) {
-        $into->reserve($into->size() + $most);
+    // a huge `$most` must not reserve what the file does not have. a small one is not worth asking for
+    usize $ask = $most;
+    if ($ask > READ_BIG) {
+        usize $left = tcp_file_left($file, $offset as int64) as usize;
+        if ($left < READ_BIG) {
+            $left = READ_BIG;
+        }
+        if ($ask > $left) {
+            $ask = $left;
+        }
+    }
+    if ($into->room() < $ask) {
+        $into->reserve($into->size() + $ask);
     }
     tcp_err $err = tcp_err();
-    int64 $got = tcp_read_file($file, $offset as int64, $into->spare(), $most as int64, &$err);
+    int64 $got = tcp_read_file($file, $offset as int64, $into->spare(), $ask as int64, &$err);
     if ($got < 0) {
         return .error(failure(.file, $err));
     }

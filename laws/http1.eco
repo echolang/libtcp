@@ -1,0 +1,181 @@
+/**
+ * Laws for what may go into a request head and what is read out of an answer's. No CR, LF or NUL
+ * gets past `token`, `visible` or `plain`, so a caller's string cannot start a second field or a
+ * second request.
+ */
+
+namespace tcp::http1;
+
+law token::every_byte(string $s) => token($s) == (!$s->empty() && tokenAll($s->view()))
+{
+    tokenEnd::stops($s);
+    if (tokenEnd($s) < $s->size()) {
+        tokenAll::each($s->view(), tokenEnd($s));
+    }
+}
+
+// all is well up to where the scan stops, and it stops short only at a byte that is not
+law tokenEnd::stops(string $s) => tokenEnd($s) <= $s->size() && tokenAll($s->view()->sub(0, tokenEnd($s)))
+    && (tokenEnd($s) == $s->size() || !tokenByte($s->byte(tokenEnd($s))));
+
+law tokenAll::each(string::view $s, usize $k) where $k < $s->size => tokenAll($s) ==> tokenByte($s->byte($k))
+{
+    law::decreases($s->size);
+
+    if ($k < $s->size - 1) {
+        tokenAll::each($s->sub(0, $s->size - 1), $k);
+    }
+}
+
+law visible::every_byte(string $s) => visible($s) == (!$s->empty() && visibleAll($s->view()))
+{
+    visibleEnd::stops($s);
+    if (visibleEnd($s) < $s->size()) {
+        visibleAll::each($s->view(), visibleEnd($s));
+    }
+}
+
+// all is well up to where the scan stops, and it stops short only at a byte that is not
+law visibleEnd::stops(string $s) => visibleEnd($s) <= $s->size() && visibleAll($s->view()->sub(0, visibleEnd($s)))
+    && (visibleEnd($s) == $s->size() || !visibleByte($s->byte(visibleEnd($s))));
+
+law visibleAll::each(string::view $s, usize $k) where $k < $s->size => visibleAll($s) ==> visibleByte($s->byte($k))
+{
+    law::decreases($s->size);
+
+    if ($k < $s->size - 1) {
+        visibleAll::each($s->sub(0, $s->size - 1), $k);
+    }
+}
+
+law plain::every_byte(string $s) => plain($s) == plainAll($s->view())
+{
+    plainEnd::stops($s);
+    if (plainEnd($s) < $s->size()) {
+        plainAll::each($s->view(), plainEnd($s));
+    }
+}
+
+// all is well up to where the scan stops, and it stops short only at a byte that is not
+law plainEnd::stops(string $s) => plainEnd($s) <= $s->size() && plainAll($s->view()->sub(0, plainEnd($s)))
+    && (plainEnd($s) == $s->size() || !plainByte($s->byte(plainEnd($s))));
+
+law plainAll::each(string::view $s, usize $k) where $k < $s->size => plainAll($s) ==> plainByte($s->byte($k))
+{
+    law::decreases($s->size);
+
+    if ($k < $s->size - 1) {
+        plainAll::each($s->sub(0, $s->size - 1), $k);
+    }
+}
+
+law decimal::every_byte(string $s) => decimal($s) == (!$s->empty() && decimalAll($s->view()))
+{
+    decimalEnd::stops($s);
+    if (decimalEnd($s) < $s->size()) {
+        decimalAll::each($s->view(), decimalEnd($s));
+    }
+}
+
+// all is well up to where the scan stops, and it stops short only at a byte that is not
+law decimalEnd::stops(string $s) => decimalEnd($s) <= $s->size() && decimalAll($s->view()->sub(0, decimalEnd($s)))
+    && (decimalEnd($s) == $s->size() || !digitByte($s->byte(decimalEnd($s))));
+
+law decimalAll::each(string::view $s, usize $k) where $k < $s->size => decimalAll($s) ==> digitByte($s->byte($k))
+{
+    law::decreases($s->size);
+
+    if ($k < $s->size - 1) {
+        decimalAll::each($s->sub(0, $s->size - 1), $k);
+    }
+}
+
+law token::is_plain(string $s) => token($s) ==> plain($s)
+{
+    token::every_byte($s);
+    plain::every_byte($s);
+    tokenAll::plain($s->view());
+}
+
+law tokenAll::plain(string::view $s) => tokenAll($s) ==> plainAll($s)
+{
+    law::decreases($s->size);
+
+    if ($s->size > 0) {
+        tokenByte::plain($s->byte($s->size - 1));
+        tokenAll::plain($s->sub(0, $s->size - 1));
+    }
+}
+
+law visible::is_plain(string $s) => visible($s) ==> plain($s)
+{
+    visible::every_byte($s);
+    plain::every_byte($s);
+    visibleAll::plain($s->view());
+}
+
+law visibleAll::plain(string::view $s) => visibleAll($s) ==> plainAll($s)
+{
+    law::decreases($s->size);
+
+    if ($s->size > 0) {
+        visibleByte::plain($s->byte($s->size - 1));
+        visibleAll::plain($s->sub(0, $s->size - 1));
+    }
+}
+
+law tokenByte::plain(uint8 $c) => tokenByte($c) ==> plainByte($c);
+
+law visibleByte::plain(uint8 $c) => visibleByte($c) ==> plainByte($c);
+
+// which bytes those are, spelled out here again so that a change to one is noticed: CR, LF and NUL
+law plainByte::exactly(uint8 $c) => plainByte($c) <==> !($c == 13 || $c == 10 || $c == 0);
+
+law visibleByte::exactly(uint8 $c) => visibleByte($c) <==> !($c <= 32 || $c == 127);
+
+law digitByte::exactly(uint8 $c) => digitByte($c) <==> !($c < 48 || $c > 57);
+
+// RFC 9110 5.6.2 by what it leaves out: controls, space, DEL and up, and "(),/:;<=>?@[\]{}
+law tokenByte::exactly(uint8 $c) => tokenByte($c) <==> !($c <= 32 || $c >= 127 || $c == 34 || $c == 40 || $c == 41 || $c == 44 || $c == 47
+    || ($c >= 58 && $c <= 64) || ($c >= 91 && $c <= 93) || $c == 123 || $c == 125);
+
+// `parse` refuses a status below 100
+law interim::but_101(Answer $a) where $a->status >= 100 => interim($a) <==> $a->status <= 199 && $a->status != 101;
+
+law hex::refuses(string $s) where $s->empty() || $s->size() > 15 => hex($s) == null;
+
+// `tokenByte` holds for every byte of `$s`, read from the last one back
+internal law function tokenAll(string::view $s) : bool
+{
+    if ($s->size == 0) {
+        return true;
+    }
+    return tokenByte($s->byte($s->size - 1)) && tokenAll($s->sub(0, $s->size - 1));
+}
+
+// `visibleByte` holds for every byte of `$s`, read from the last one back
+internal law function visibleAll(string::view $s) : bool
+{
+    if ($s->size == 0) {
+        return true;
+    }
+    return visibleByte($s->byte($s->size - 1)) && visibleAll($s->sub(0, $s->size - 1));
+}
+
+// `plainByte` holds for every byte of `$s`, read from the last one back
+internal law function plainAll(string::view $s) : bool
+{
+    if ($s->size == 0) {
+        return true;
+    }
+    return plainByte($s->byte($s->size - 1)) && plainAll($s->sub(0, $s->size - 1));
+}
+
+// `digitByte` holds for every byte of `$s`, read from the last one back
+internal law function decimalAll(string::view $s) : bool
+{
+    if ($s->size == 0) {
+        return true;
+    }
+    return digitByte($s->byte($s->size - 1)) && decimalAll($s->sub(0, $s->size - 1));
+}

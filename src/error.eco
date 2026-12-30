@@ -269,14 +269,17 @@ internal enum Kind
     }
 }
 
+// the most bytes an OS text comes to, its NUL too
+internal const int32 ERROR_TEXT_MAX = 512;
+
 /**
  * The OS text for one failure.
  */
 internal function errorText(const tcp_err& $err) : string
 {
     string $text = '';
-    $text->reserve(512);
-    int32 $n = tcp_error_text($err->kind, $err->code, $text->spare(), 512);
+    $text->reserve(ERROR_TEXT_MAX as usize);
+    int32 $n = tcp_error_text($err->kind, $err->code, $text->spare(), ERROR_TEXT_MAX);
     if ($n <= 0) {
         return "error {$err->code}";
     }

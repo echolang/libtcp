@@ -24,6 +24,11 @@ jobs:
 
       - uses: echolang/setup-echo@v1
 
+      # not `test --prove`: over the whole test program the prover gives up on laws whose arguments
+      # the I/O code might alias
+      - name: Prove the laws
+        run: echoc prove
+
       - name: Build and test
         run: echoc test
 

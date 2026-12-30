@@ -1,0 +1,27 @@
+/**
+ * The ASCII bytes the parsers look for, by name.
+ */
+
+namespace tcp;
+
+internal const uint8 NUL = 0;
+internal const uint8 TAB = 9;
+internal const uint8 LINE_FEED = 10;
+internal const uint8 CARRIAGE_RETURN = 13;
+internal const uint8 SPACE = 32;
+internal const uint8 DOT = 46;
+internal const uint8 COLON = 58;
+internal const uint8 DELETE = 127;
+
+internal const uint8 DIGIT_0 = 48;
+internal const uint8 DIGIT_9 = 57;
+
+internal const uint8 UPPER_A = 65;
+internal const uint8 UPPER_F = 70;
+internal const uint8 UPPER_X = 88;
+internal const uint8 UPPER_Z = 90;
+
+internal const uint8 LOWER_A = 97;
+internal const uint8 LOWER_F = 102;
+internal const uint8 LOWER_X = 120;
+internal const uint8 LOWER_Z = 122;

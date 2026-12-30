@@ -6,6 +6,7 @@
 use std::fs;
 use std::io;
 use std::thread;
+use std::time;
 
 /**
  * Both ends of a connection as links.
@@ -69,6 +70,20 @@ internal class Scratch
     {
         return $this->file->fd();
     }
+
+    /**
+     * The next `$n` bytes by the file's own position.
+     */
+    public function next(usize $n) : string
+    {
+        string $out = '';
+        $out->reserve($n);
+        usize $got = guard $this->file->read($out->spare(), $n) else ($e) {
+            die("read: {$e}");
+        }
+        $out->commit($got);
+        return $out;
+    }
 }
 
 test a_link_reads_and_writes_as_its_stream_does
@@ -110,6 +125,53 @@ test closing_a_link_ends_a_wait_on_it
     thread::sleep(30);
     $p->a->close();
     assert($waiting->wait() == 'closed');
+}
+
+test a_close_ends_a_wait_that_is_just_starting
+{
+    int32 $round = 0;
+    while ($round < 200) {
+        LinkPair $p = linkedPair();
+        tcp::Link $a = $p->a;
+        thread::task<string> $waiting = guard thread::spawn(function() : string {
+            return failed($a->wait(.read, ms(5000)));
+        }) else ($e) {
+            die('spawn failed');
+        }
+        // no sleep: the close lands before, in and after the wait's first steps
+        $p->a->close();
+        string $how = $waiting->wait();
+        expect($how == 'closed', "round {$round}: {$how}");
+        $round++;
+    }
+}
+
+test a_long_wait_keeps_its_deadline
+{
+    LinkPair $p = linkedPair();
+    time::instant $since = time::instant::now();
+    bool $came = guard $p->a->wait(.read, ms(200));
+    int64 $took = elapsedMs($since);
+    assert(!$came, 'nothing to read');
+    expect($took >= 195, "gave up after {$took} ms");
+}
+
+test a_wait_for_a_shut_direction_fails_at_once
+{
+    LinkPair $p = linkedPair();
+    guard $p->a->shutdown(.read);
+    assert(failed($p->a->wait(.read, ms(5000))) == 'closed', 'the read side is shut');
+    bool $room = guard $p->a->wait(.both, ms(1000));
+    assert($room, 'the write side is open');
+    guard $p->a->shutdown(.write);
+    assert(failed($p->a->wait(.write, ms(5000))) == 'closed', 'the write side is shut');
+    assert(failed($p->a->wait(.both, ms(5000))) == 'closed', 'both are');
+
+    guard $p->b->shutdown(.write);
+    LinkPair $q = linkedPair();
+    guard $q->a->shutdown(.write);
+    bool $quiet = guard $q->a->wait(.both, ms(20));
+    assert(!$quiet, 'only the read side is waited for, and it is quiet');
 }
 
 test a_link_on_a_poller
@@ -241,5 +303,39 @@ test a_file_is_read_at_an_offset
     usize $n = guard tcp::readFileAt($f->fd(), 6, 100, $into);
     assert($n == 5 && $into == '> world');
     usize $end = guard tcp::readFileAt($f->fd(), 11, 100, $into);
+    assert($end == 0, 'the end');
+}
+
+test a_read_at_an_offset_reserves_no_more_than_it_reads
+{
+    Scratch $f = Scratch('huge', 'hello world');
+    string $into = '> ';
+    usize $n = guard tcp::readFileAt($f->fd(), 6, usize::max(), $into);
+    assert($n == 5 && $into == '> world');
+    assert($into->room() < 4000000, 'no room for what the file does not have');
+}
+
+test the_files_own_position_stays
+{
+    Scratch $f = Scratch('position', 'head body tail');
+    LinkPair $p = linkedPair();
+    assert($f->next(5) == 'head ');
+    string $at = '';
+    usize $n = guard tcp::readFileAt($f->fd(), 10, 4, $at);
+    assert($at == 'tail');
+    usize? $put = guard $p->a->trySendFile($f->fd(), 0, 14);
+    string $rest = $f->next(4);
+    expect($rest == 'body', "went on at '{$rest}'");
+}
+
+test a_whole_file_is_read_in_one_call
+{
+    string $bytes = pattern(3000000);
+    Scratch $f = Scratch('one', $bytes);
+    string $into = '';
+    usize $n = guard tcp::readFileAt($f->fd(), 0, usize::max(), $into);
+    assert($n == 3000000, 'no loop for what fits in one read');
+    assert(firstDiff($into, $bytes) == -1);
+    usize $end = guard tcp::readFileAt($f->fd(), 3000000, usize::max(), $into);
     assert($end == 0, 'the end');
 }

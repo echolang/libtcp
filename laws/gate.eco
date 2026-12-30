@@ -1,0 +1,29 @@
+/**
+ * Laws for the word a `Gate` keeps: what one step does to it. That steps from different threads
+ * do not lose each other is the atomic's business (tests/concurrency.eco), not shown here.
+ */
+
+namespace tcp;
+
+// each state bit is its own, and none is part of the count
+law gate_bits_are_apart() => GATE_USERS + GATE_CLOSED + GATE_BROKEN + GATE_WRITE_SHUT + GATE_READ_SHUT + GATE_MORE
+        == (GATE_USERS | GATE_CLOSED | GATE_BROKEN | GATE_WRITE_SHUT | GATE_READ_SHUT | GATE_MORE);
+
+// short of 67 million calls at once, a call coming in never spills into the state
+law gateEntered::keeps_state(int32 $w) where ($w & GATE_USERS) < GATE_USERS
+    => (gateEntered($w) & ~GATE_USERS) == ($w & ~GATE_USERS) && (gateEntered($w) & GATE_USERS) == ($w & GATE_USERS) + 1;
+
+law gateShut::closes(int32 $w) where ($w & GATE_USERS) < GATE_USERS
+    => (gateShut($w) & ~GATE_USERS) == (($w & ~GATE_USERS) | GATE_CLOSED) && (gateShut($w) & GATE_USERS) == ($w & GATE_USERS) + 1;
+
+// an open handle is never released by a call that leaves it
+law gateExit::open_stays(int32 $was) where ($was & GATE_CLOSED) == 0 => !gateExit($was)->closed && !gateExit($was)->last;
+
+// of the calls that leave after a close, the one that leaves nobody behind is the last
+law gateExit::last_is_alone(int32 $was) where ($was & GATE_USERS) > 0, ($was & GATE_CLOSED) != 0
+    => gateExit($was)->closed && (gateExit($was)->last <==> (($was - 1) & GATE_USERS) == 0);
+
+// closing an idle handle makes the closer the last; with a call inside it is not
+law gateShut::closer_releases(int32 $w) where ($w & GATE_USERS) < GATE_USERS => gateExit(gateShut($w))->last <==> ($w & GATE_USERS) == 0;
+
+law gateIdle::nobody_inside(int32 $w) => gateIdle($w) <==> ($w & GATE_CLOSED) == 0 && ($w & GATE_USERS) == 0;

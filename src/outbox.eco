@@ -5,6 +5,9 @@
 
 namespace tcp;
 
+// the most an outbox owes unless told otherwise
+internal const usize OUTBOX_LIMIT = 16 * 1024 * 1024;
+
 public class Outbox
 {
     /**
@@ -17,7 +20,7 @@ public class Outbox
     // the sink still held bytes of its own after the last flush (a TLS layer's ciphertext)
     private bool $held;
 
-    public constructor(limit: usize $limit = 16777216)
+    public constructor(limit: usize $limit = OUTBOX_LIMIT)
     {
         $this->limit = $limit;
         $this->queue = '';

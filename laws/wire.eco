@@ -1,0 +1,81 @@
+/**
+ * Laws for the fixed-width integers: what a `put` appends is what the read of the same width
+ * and order gives back, wherever in the string it landed, and the bytes before it stay.
+ */
+
+namespace tcp::wire;
+
+law putBe16::reads_back(string $s, uint16 $v) => be16(withBe16($s, $v), $s->size()) == $v;
+
+law putBe16::appends(string $s, uint16 $v) => withBe16($s, $v)->size() == $s->size() + 2 && withBe16($s, $v)->sub(0, $s->size()) == $s;
+
+law putBe32::reads_back(string $s, uint32 $v) => be32(withBe32($s, $v), $s->size()) == $v;
+
+law putBe32::appends(string $s, uint32 $v) => withBe32($s, $v)->size() == $s->size() + 4 && withBe32($s, $v)->sub(0, $s->size()) == $s;
+
+law putBe64::reads_back(string $s, uint64 $v) => be64(withBe64($s, $v), $s->size()) == $v;
+
+law putBe64::appends(string $s, uint64 $v) => withBe64($s, $v)->size() == $s->size() + 8 && withBe64($s, $v)->sub(0, $s->size()) == $s;
+
+law putLe16::reads_back(string $s, uint16 $v) => le16(withLe16($s, $v), $s->size()) == $v;
+
+law putLe16::appends(string $s, uint16 $v) => withLe16($s, $v)->size() == $s->size() + 2 && withLe16($s, $v)->sub(0, $s->size()) == $s;
+
+law putLe24::reads_back(string $s, uint32 $v) => le24(withLe24($s, $v), $s->size()) == ($v & 0xFFFFFF);
+
+law putLe24::appends(string $s, uint32 $v) => withLe24($s, $v)->size() == $s->size() + 3 && withLe24($s, $v)->sub(0, $s->size()) == $s;
+
+law putLe32::reads_back(string $s, uint32 $v) => le32(withLe32($s, $v), $s->size()) == $v;
+
+law putLe32::appends(string $s, uint32 $v) => withLe32($s, $v)->size() == $s->size() + 4 && withLe32($s, $v)->sub(0, $s->size()) == $s;
+
+law putLe64::reads_back(string $s, uint64 $v) => le64(withLe64($s, $v), $s->size()) == $v;
+
+law putLe64::appends(string $s, uint64 $v) => withLe64($s, $v)->size() == $s->size() + 8 && withLe64($s, $v)->sub(0, $s->size()) == $s;
+
+// reading back is not enough: both sides could agree on the wrong order
+law putBe32::high_first(uint32 $v) => withBe32('', $v)->byte(0) == (($v >> 24) as uint8) && withBe32('', $v)->byte(3) == (($v & 0xFF) as uint8);
+
+law putLe32::low_first(uint32 $v) => withLe32('', $v)->byte(0) == (($v & 0xFF) as uint8) && withLe32('', $v)->byte(3) == (($v >> 24) as uint8);
+
+internal law function withBe16(string $s, uint16 $v) : string
+{
+    putBe16($s, $v);
+    return $s;
+}
+
+internal law function withBe32(string $s, uint32 $v) : string
+{
+    putBe32($s, $v);
+    return $s;
+}
+
+internal law function withBe64(string $s, uint64 $v) : string
+{
+    putBe64($s, $v);
+    return $s;
+}
+
+internal law function withLe16(string $s, uint16 $v) : string
+{
+    putLe16($s, $v);
+    return $s;
+}
+
+internal law function withLe24(string $s, uint32 $v) : string
+{
+    putLe24($s, $v);
+    return $s;
+}
+
+internal law function withLe32(string $s, uint32 $v) : string
+{
+    putLe32($s, $v);
+    return $s;
+}
+
+internal law function withLe64(string $s, uint64 $v) : string
+{
+    putLe64($s, $v);
+    return $s;
+}
