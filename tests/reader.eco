@@ -111,6 +111,23 @@ test tcp_a_reader_refuses_a_message_over_its_max
     assert(said($ok->until("\r\n")) == 'abcd', 'and it fits');
 }
 
+test tcp_a_reader_without_a_cap_waits_for_the_delimiter
+{
+    tcp::Reader $r = tcp::Reader(max: usize::max());
+    $r->feed('half a li');
+    assert(said($r->until("\r\n")) == 'null', 'no cap to be over');
+    $r->feed("ne\r\n");
+    assert(said($r->until("\r\n")) == 'half a line');
+}
+
+test tcp_an_empty_delimiter_is_refused
+{
+    tcp::Reader $r = tcp::Reader();
+    $r->feed('abc');
+    assert(said($r->until('')) == 'invalid', 'it would find an empty message for ever');
+    assert($r->buffered() == 3, 'nothing is consumed');
+}
+
 test tcp_a_mysql_style_header_parses_with_peek_and_wire
 {
     // a MySQL packet: a 3-byte little-endian length, a sequence byte, then the payload
@@ -280,17 +297,17 @@ test tcp_the_peer_closing_is_eof_with_the_partial_kept
     assert(said($r->exactly($pair->server, 10, ms(5000))) == 'eof', 'eof again');
 }
 
-test tcp_pulled_lines_come_out_without_waiting
+test tcp_tried_lines_come_out_without_waiting
 {
     tcp::StreamPair $pair = connectedPair();
     tcp::Reader $r = tcp::Reader();
-    assert(said($r->pullUntil($pair->server, "\n")) == 'null', 'nothing yet is null');
+    assert(said($r->tryUntil($pair->server, "\n")) == 'null', 'nothing yet is null');
 
     send($pair->client, "a\nb\nc");
     thread::sleep(50);
-    assert(said($r->pullUntil($pair->server, "\n")) == 'a', 'the first');
-    assert(said($r->pullUntil($pair->server, "\n")) == 'b', 'the second');
-    assert(said($r->pullUntil($pair->server, "\n")) == 'null', 'half a line waits');
+    assert(said($r->tryUntil($pair->server, "\n")) == 'a', 'the first');
+    assert(said($r->tryUntil($pair->server, "\n")) == 'b', 'the second');
+    assert(said($r->tryUntil($pair->server, "\n")) == 'null', 'half a line waits');
 
     send($pair->client, "\n");
     guard $pair->client->shutdown(.write) else ($e) {
@@ -298,19 +315,19 @@ test tcp_pulled_lines_come_out_without_waiting
     }
     thread::sleep(50);
     // the line that came with the close still comes out first
-    assert(said($r->pullUntil($pair->server, "\n")) == 'c', 'the last line');
-    assert(said($r->pullUntil($pair->server, "\n")) == 'eof', 'then the end');
+    assert(said($r->tryUntil($pair->server, "\n")) == 'c', 'the last line');
+    assert(said($r->tryUntil($pair->server, "\n")) == 'eof', 'then the end');
 }
 
-test tcp_pulled_fixed_sizes_come_out_without_waiting
+test tcp_tried_fixed_sizes_come_out_without_waiting
 {
     tcp::StreamPair $pair = connectedPair();
     tcp::Reader $r = tcp::Reader();
     send($pair->client, 'abcdefg');
     thread::sleep(50);
-    assert(said($r->pullExactly($pair->server, 3)) == 'abc', 'the first');
-    assert(said($r->pullExactly($pair->server, 3)) == 'def', 'the second');
-    assert(said($r->pullExactly($pair->server, 3)) == 'null', 'one byte is not three');
+    assert(said($r->tryExactly($pair->server, 3)) == 'abc', 'the first');
+    assert(said($r->tryExactly($pair->server, 3)) == 'def', 'the second');
+    assert(said($r->tryExactly($pair->server, 3)) == 'null', 'one byte is not three');
     assert($r->buffered() == 1, 'and it stays');
 }
 

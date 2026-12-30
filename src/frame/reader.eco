@@ -1,7 +1,7 @@
 /**
  * Turns the bytes of one connection back into frames. The core is free of I/O (`feed` in, `take`
  * out). `read` drives it from any `tcp::Source` under a deadline and keeps a partial frame;
- * `pull` drives it from a reactor. The idle limit lives here too: both paths go by `idleAt`.
+ * `tryRead` drives it from a reactor. The idle limit lives here too: both paths go by `idleAt`.
  */
 
 namespace tcp::frame;
@@ -11,8 +11,11 @@ use std::time;
 public class Reader
 {
     public const usize $max;
-    // not a public const: echoc 0.8 cannot assign a const nullable struct field
-    private time::duration? $idleLimit;
+
+    /**
+     * How long the peer may go without a whole frame, or null for as long as it likes.
+     */
+    public const time::duration? $idle;
     private tcp::Reader $in;
     private time::instant $lastFrame;
     // false once a frame was taken and the idle clock has not been restarted for it yet
@@ -27,7 +30,7 @@ public class Reader
     public constructor(max: usize $max, idle: time::duration? $idle = null)
     {
         $this->max = $max;
-        $this->idleLimit = $idle;
+        $this->idle = $idle;
         // the frame cap is checked here, against the prefix: the bytes reader only buffers
         usize $buffered = usize::max();
         if ($max <= usize::max() - HEADER) {
@@ -38,23 +41,16 @@ public class Reader
         $this->stamped = true;
     }
 
-    public const function idle() : time::duration?
-    {
-        return $this->idleLimit;
-    }
-
     /**
      * When the conversation goes idle: no whole frame by then. Never without a limit. `read`
-     * answers `.idle` itself. A reactor waits no later than its readers' earliest, then `pull`s
-     * once more, so a frame already in the socket beats the limit.
+     * answers `.idle` itself. A reactor waits no later than its readers' earliest, then calls
+     * `tryRead` once more, so a frame already in the socket beats the limit.
      */
     public const function idleAt() : tcp::Deadline
     {
-        time::duration? $limit = $this->idleLimit;
-        if ($limit == null) {
+        time::duration $span = guard $this->idle else {
             return tcp::Deadline::never();
         }
-        time::duration $span = guard $limit;
         return tcp::Deadline(at: $this->lastFrame + $span);
     }
 
@@ -79,27 +75,25 @@ public class Reader
      */
     public function take() : result<string?, Error>
     {
-        string? $none = null;
-        string $prefix = guard $this->in->peek(HEADER) else {
+        if ($this->in->buffered() < HEADER) {
             $this->settle();
-            return .ok($none);
+            return .ok(null);
         }
 
-        uint64 $size = length($prefix);
+        uint64 $size = $this->announced();
         if ($size > ($this->max as uint64)) {
             return .error(.tooLarge($size));
         }
         if ($this->in->buffered() < HEADER + ($size as usize)) {
             $this->settle();
-            return .ok($none);
+            return .ok(null);
         }
 
         // no clock read here: `settle` restarts the idle clock once a take comes up empty, so
         // frames already in the buffer come out without a system call each
         $this->stamped = false;
         $this->in->skip(HEADER);
-        string? $body = $this->in->take($size as usize);
-        return .ok($body);
+        return .ok($this->in->take($size as usize));
     }
 
     /**
@@ -112,15 +106,13 @@ public class Reader
     {
         bool $first = true;
         while (true) {
-            string? $ready = guard $this->take() else ($e) {
-                return .error($e);
-            }
+            string? $ready = try $this->take();
             if ($ready != null) {
                 return .ok($ready);
             }
 
             tcp::Deadline $until = $by;
-            if ($this->idleLimit != null) {
+            if ($this->idle != null) {
                 $until = $by->earlier($this->idleAt());
             }
             // the first pass always reads once, so a frame already in the socket beats the limits
@@ -128,13 +120,11 @@ public class Reader
                 if ($this->idleAt()->passed()) {
                     return .error(.idle);
                 }
-                string? $none = null;
-                return .ok($none);
+                return .ok(null);
             }
             $first = false;
 
-            tcp::Deadline? $wait = $until;
-            result<usize?, tcp::Error> $got = $this->in->fillFor($src, $this->need(), $wait);
+            result<usize?, tcp::Error> $got = $this->in->fillFor($src, $this->need(), $until);
             if (!$got->has_value()) {
                 return .error($this->failed($got->failure()));
             }
@@ -148,14 +138,10 @@ public class Reader
      * come out first, then `.end`, or `.truncated` if the close cut a frame short. `.idle` once
      * the limit has passed with the socket empty, so a frame already there still beats it.
      */
-    public function pull<S : tcp::Source>(S $src) : result<string?, Error>
+    public function tryRead<S : tcp::Source>(S $src) : result<string?, Error>
     {
-        string? $none = null;
-        tcp::Deadline? $now = null;
         while (true) {
-            string? $ready = guard $this->take() else ($e) {
-                return .error($e);
-            }
+            string? $ready = try $this->take();
             if ($ready != null) {
                 return .ok($ready);
             }
@@ -163,7 +149,7 @@ public class Reader
                 return .error($this->endOfStream());
             }
 
-            result<usize?, tcp::Error> $got = $this->in->fillFor($src, $this->need(), $now);
+            result<usize?, tcp::Error> $got = $this->in->fillFor($src, $this->need(), null);
             if (!$got->has_value()) {
                 return .error($this->failed($got->failure()));
             }
@@ -171,7 +157,7 @@ public class Reader
                 if ($this->idleAt()->passed()) {
                     return .error(.idle);
                 }
-                return .ok($none);
+                return .ok(null);
             }
         }
     }
@@ -182,10 +168,18 @@ public class Reader
      */
     private const function need() : usize
     {
-        string $prefix = guard $this->in->peek(HEADER) else {
+        if ($this->in->buffered() < HEADER) {
             return 0;
         }
-        return HEADER + (length($prefix) as usize);
+        return HEADER + ($this->announced() as usize);
+    }
+
+    /**
+     * The length the buffered prefix announces, read in place. It has to be there.
+     */
+    private const function announced() : uint64
+    {
+        return tcp::wire::be32($this->in->window(HEADER)) as uint64;
     }
 
     /**
@@ -194,11 +188,7 @@ public class Reader
      */
     private const function failed(tcp::Error $e) : Error
     {
-        bool $eof = match ($e) {
-            tcp::Error::eof => true,
-            else => false,
-        };
-        if ($eof) {
+        if ($e->ended()) {
             return $this->endOfStream();
         }
         return .transport($e);
@@ -213,7 +203,7 @@ public class Reader
             return;
         }
         $this->stamped = true;
-        if ($this->idleLimit != null) {
+        if ($this->idle != null) {
             $this->lastFrame = time::instant::now();
         }
     }

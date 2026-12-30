@@ -1,5 +1,5 @@
 /**
- * The reactor's halves without a reactor: `frame::Reader::pull` taking frames off a stream
+ * The reactor's halves without a reactor: `frame::Reader::tryRead` taking frames off a stream
  * without waiting, and `Outbox` keeping what a try write could not send.
  */
 
@@ -7,7 +7,7 @@ use std::thread;
 use std::time;
 
 /**
- * What `pull` hands out until it fails, with a short sleep after each null: the bodies, then the
+ * What `tryRead` hands out until it fails, with a short sleep after each null: the bodies, then the
  * failure's name.
  */
 internal function pullAll(tcp::frame::Reader $r, tcp::Stream $s) : array<string>
@@ -15,7 +15,7 @@ internal function pullAll(tcp::frame::Reader $r, tcp::Stream $s) : array<string>
     array<string> $got = array<string>();
     tcp::Deadline $by = ms(5000);
     while (!$by->passed()) {
-        result<string?, tcp::frame::Error> $next = $r->pull($s);
+        result<string?, tcp::frame::Error> $next = $r->tryRead($s);
         if (!$next->has_value()) {
             tcp::frame::Error $e = $next->failure();
             $got[] = $e->name();
@@ -49,17 +49,17 @@ internal function watching(tcp::Outbox $out, tcp::Stream $on, bool $reading) : s
     };
 }
 
-test tcp_pull_with_nothing_there_is_null
+test tcp_try_read_with_nothing_there_is_null
 {
     tcp::StreamPair $pair = connectedPair();
     tcp::frame::Reader $r = tcp::frame::Reader(max: 1024);
-    string? $got = guard $r->pull($pair->server) else ($e) {
+    string? $got = guard $r->tryRead($pair->server) else ($e) {
         die("pull: {$e}");
     }
     assert($got == null, 'nothing yet, and no wait');
 }
 
-test tcp_pull_hands_out_the_frames_that_came_with_the_end
+test tcp_try_read_hands_out_the_frames_that_came_with_the_end
 {
     tcp::StreamPair $pair = connectedPair();
     sendFrame($pair->client, 'a');
@@ -76,7 +76,7 @@ test tcp_pull_hands_out_the_frames_that_came_with_the_end
     expect($got[3] == 'end', "then the end: {$got[3]}");
 }
 
-test tcp_pull_reports_a_frame_cut_short
+test tcp_try_read_reports_a_frame_cut_short
 {
     tcp::StreamPair $pair = connectedPair();
     send($pair->client, tcp::frame::header(10));
@@ -88,30 +88,30 @@ test tcp_pull_reports_a_frame_cut_short
     expect($got->count() == 1 && $got[0] == 'truncated', 'a close partway through a frame is truncated');
 }
 
-test tcp_pull_goes_idle_only_once_the_socket_is_empty
+test tcp_try_read_goes_idle_only_once_the_socket_is_empty
 {
     tcp::StreamPair $pair = connectedPair();
     tcp::frame::Reader $r = tcp::frame::Reader(max: 1024, idle: time::duration::millis(50));
     sendFrame($pair->client, 'late but here');
     thread::sleep(150);
-    string? $first = guard $r->pull($pair->server) else ($e) {
+    string? $first = guard $r->tryRead($pair->server) else ($e) {
         die("a frame already in the socket beats the idle limit: {$e}");
     }
     assert($first != null, 'it comes out');
-    string? $quiet = guard $r->pull($pair->server) else ($e) {
+    string? $quiet = guard $r->tryRead($pair->server) else ($e) {
         die("the idle clock restarts after a frame: {$e}");
     }
     assert($quiet == null, 'nothing more yet');
     thread::sleep(150);
-    string $why = frameFailed($r->pull($pair->server));
+    string $why = frameFailed($r->tryRead($pair->server));
     expect($why == 'idle', "no frame within the limit is idle: {$why}");
 }
 
-test tcp_pull_on_a_closed_stream_says_why
+test tcp_try_read_on_a_closed_stream_says_why
 {
     tcp::StreamPair $pair = connectedPair();
     $pair->server->close();
-    string $why = frameFailed(tcp::frame::Reader(max: 1024)->pull($pair->server));
+    string $why = frameFailed(tcp::frame::Reader(max: 1024)->tryRead($pair->server));
     expect($why == 'transport:closed', "pull on a closed stream: {$why}");
 }
 
@@ -188,18 +188,18 @@ test tcp_an_outbox_keeps_what_did_not_fit
     expect($diff == -1, "every byte once, in order; first difference at {$diff}");
 }
 
-test tcp_pull_keeps_answering_the_end
+test tcp_try_read_keeps_answering_the_end
 {
     tcp::StreamPair $pair = connectedPair();
     $pair->client->close();
     tcp::frame::Reader $r = tcp::frame::Reader(max: 1024);
     array<string> $got = pullAll($r, $pair->server);
     expect($got->count() == 1 && $got[0] == 'end', 'a close with nothing sent is the end');
-    string $again = frameFailed($r->pull($pair->server));
+    string $again = frameFailed($r->tryRead($pair->server));
     expect($again == 'end', "and the next pull says so again, without a read: {$again}");
 }
 
-test tcp_pull_refuses_a_frame_over_the_cap
+test tcp_try_read_refuses_a_frame_over_the_cap
 {
     tcp::StreamPair $pair = connectedPair();
     send($pair->client, tcp::frame::header(1025));
@@ -208,7 +208,7 @@ test tcp_pull_refuses_a_frame_over_the_cap
     expect($got->count() == 1 && $got[0] == 'tooLarge', "a prefix over the cap: {$got[0]}");
 }
 
-test tcp_pull_takes_a_large_frame_over_many_reads
+test tcp_try_read_takes_a_large_frame_over_many_reads
 {
     tcp::StreamPair $pair = connectedPair();
     tcp::Stream $client = $pair->client;
@@ -228,7 +228,7 @@ test tcp_pull_takes_a_large_frame_over_many_reads
     expect($diff == -1, "every byte, in order; first difference at {$diff}");
 }
 
-test tcp_pull_and_feed_share_one_buffer
+test tcp_try_read_and_feed_share_one_buffer
 {
     tcp::StreamPair $pair = connectedPair();
     tcp::frame::Reader $r = tcp::frame::Reader(max: 1024);

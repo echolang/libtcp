@@ -1,8 +1,8 @@
 /**
  * A buffered reader for any wire format: a line protocol (Redis), a length in a header (MySQL,
  * Postgres, frames), or both. The core is free of I/O (`feed` in, `take` and `until` out).
- * `exactly` and `until` drive it from any `Source` under a deadline; `pullExactly` and
- * `pullUntil` from a reactor. Bytes past a message stay buffered, and `rest` hands them over
+ * `exactly` and `until` drive it from any `Source` under a deadline; `tryExactly` and
+ * `tryUntil` from a reactor. Bytes past a message stay buffered, and `rest` hands them over
  * whole, to a TLS layer after a plaintext start.
  */
 
@@ -15,7 +15,7 @@ internal const usize READ_CHUNK = 64 * 1024;
 internal const usize READ_BIG = 1024 * 1024;
 
 // the longest message a reader holds unless told otherwise
-internal const usize READER_MAX = 1024 * 1024;
+public const usize READER_MAX = 1024 * 1024;
 
 public class Reader
 {
@@ -84,12 +84,10 @@ public class Reader
      */
     public const function peek(usize $n) : string?
     {
-        string? $none = null;
         if ($this->buffered() < $n) {
-            return $none;
+            return null;
         }
-        string? $copy = $this->pending->sub($this->start, $n)->clone();
-        return $copy;
+        return $this->pending->sub($this->start, $n)->clone();
     }
 
     /**
@@ -111,13 +109,11 @@ public class Reader
      */
     public const function find(const string& $delim) : usize?
     {
-        usize? $none = null;
         usize $at = $this->pending->find($delim, $this->start);
         if ($delim->empty() || $at == $this->pending->size()) {
-            return $none;
+            return null;
         }
-        usize? $found = $at - $this->start;
-        return $found;
+        return $at - $this->start;
     }
 
     /**
@@ -127,10 +123,9 @@ public class Reader
      */
     public function take(usize $n) : string?
     {
-        string? $none = null;
         usize $have = $this->buffered();
         if ($have < $n) {
-            return $none;
+            return null;
         }
         $this->scanned = 0;
 
@@ -138,14 +133,13 @@ public class Reader
         // message is the buffer's only owner (a sub would still share it)
         string $shared = $this->pending->sub($this->start, $n);
         if ($n * 2 >= $this->pending->capacity()) {
-            string? $whole = $shared;
             $this->pending = $this->pending->sub($this->start + $n, $have - $n)->clone();
             $this->start = 0;
-            return $whole;
+            return $shared;
         }
 
         // a small one is copied out, so the buffer stays this reader's and is reused
-        string? $copy = $shared->clone();
+        string $copy = $shared->clone();
         $shared = '';
         $this->advance($n);
         return $copy;
@@ -185,19 +179,19 @@ public class Reader
         if ($n > $this->max) {
             return .error(.tooLarge($n as uint64));
         }
-        string? $got = $this->take($n);
-        return .ok($got);
+        return .ok($this->take($n));
     }
 
     /**
      * The bytes before the next `$delim`, consumed with it, or null while it is not buffered.
-     * `.tooLarge` once more than `max` bytes are buffered without it. A long message is not
-     * searched again from its start on every call.
+     * `.tooLarge` once more than `max` bytes are buffered without it, `.invalid` for an empty
+     * `$delim`. A long message is not searched again from its start on every call.
      */
     public function until(const string& $delim) : result<string?, Error>
     {
-        string? $none = null;
-        assert(!$delim->empty(), 'an empty delimiter');
+        if ($delim->empty()) {
+            return .error(.invalid('an empty delimiter'));
+        }
         if ($this->scanFor != $delim) {
             $this->scanFor = $delim;
             $this->scanned = 0;
@@ -212,10 +206,11 @@ public class Reader
         if ($at == $this->pending->size()) {
             usize $have = $this->buffered();
             $this->scanned = $have;
-            if ($have >= $this->max + $delim->size()) {
+            // not `max` plus the delimiter: a reader without a cap would wrap
+            if ($have >= $delim->size() && $have - $delim->size() >= $this->max) {
                 return .error(.tooLarge($have as uint64));
             }
-            return .ok($none);
+            return .ok(null);
         }
 
         usize $len = $at - $this->start;
@@ -242,8 +237,7 @@ public class Reader
      */
     public function tryFill<S : Source>(S $src) : result<usize?, Error>
     {
-        Deadline? $none = null;
-        return $this->fillFor($src, 0, $none);
+        return $this->fillFor($src, 0, null);
     }
 
     /**
@@ -253,12 +247,9 @@ public class Reader
      */
     public function exactly<S : Source>(S $src, usize $n, Deadline $by) : result<string?, Error>
     {
-        bool $there = guard $this->ensure($src, $n, $by) else ($e) {
-            return .error($e);
-        }
+        bool $there = try $this->ensure($src, $n, $by);
         if (!$there) {
-            string? $none = null;
-            return .ok($none);
+            return .ok(null);
         }
         return $this->exactly($n);
     }
@@ -282,11 +273,7 @@ public class Reader
             }
             $first = false;
 
-            Deadline? $until = $by;
-            result<usize?, Error> $got = $this->fillFor($src, $n, $until);
-            if (!$got->has_value()) {
-                return .error($got->failure());
-            }
+            try $this->fillFor($src, $n, $by);
         }
         return .ok(true);
     }
@@ -298,25 +285,18 @@ public class Reader
      */
     public function until<S : Source>(S $src, const string& $delim, Deadline $by) : result<string?, Error>
     {
-        string? $none = null;
         bool $first = true;
         while (true) {
-            string? $ready = guard $this->until($delim) else ($e) {
-                return .error($e);
-            }
+            string? $ready = try $this->until($delim);
             if ($ready != null) {
                 return .ok($ready);
             }
             if (!$first && $by->passed()) {
-                return .ok($none);
+                return .ok(null);
             }
             $first = false;
 
-            Deadline? $until = $by;
-            result<usize?, Error> $got = $this->fillFor($src, 0, $until);
-            if (!$got->has_value()) {
-                return .error($got->failure());
-            }
+            try $this->fillFor($src, 0, $by);
         }
     }
 
@@ -325,14 +305,10 @@ public class Reader
      * to. For a reactor, which calls it until it answers null. Bytes that came in with the peer's
      * close still come out first, then `.eof`.
      */
-    public function pullExactly<S : Source>(S $src, usize $n) : result<string?, Error>
+    public function tryExactly<S : Source>(S $src, usize $n) : result<string?, Error>
     {
-        string? $none = null;
-        Deadline? $now = null;
         while (true) {
-            string? $ready = guard $this->exactly($n) else ($e) {
-                return .error($e);
-            }
+            string? $ready = try $this->exactly($n);
             if ($ready != null) {
                 return .ok($ready);
             }
@@ -340,11 +316,9 @@ public class Reader
                 return .error(.eof);
             }
 
-            usize? $got = guard $this->fillFor($src, $n, $now) else ($e) {
-                return .error($e);
-            }
+            usize? $got = try $this->fillFor($src, $n, null);
             if ($got == null) {
-                return .ok($none);
+                return .ok(null);
             }
         }
     }
@@ -354,14 +328,10 @@ public class Reader
      * when it would have to. Call it until it answers null. Messages that came in with the peer's
      * close still come out first, then `.eof`.
      */
-    public function pullUntil<S : Source>(S $src, const string& $delim) : result<string?, Error>
+    public function tryUntil<S : Source>(S $src, const string& $delim) : result<string?, Error>
     {
-        string? $none = null;
-        Deadline? $now = null;
         while (true) {
-            string? $ready = guard $this->until($delim) else ($e) {
-                return .error($e);
-            }
+            string? $ready = try $this->until($delim);
             if ($ready != null) {
                 return .ok($ready);
             }
@@ -369,11 +339,9 @@ public class Reader
                 return .error(.eof);
             }
 
-            usize? $got = guard $this->fillFor($src, 0, $now) else ($e) {
-                return .error($e);
-            }
+            usize? $got = try $this->fillFor($src, 0, null);
             if ($got == null) {
-                return .ok($none);
+                return .ok(null);
             }
         }
     }
@@ -397,27 +365,19 @@ public class Reader
         return $this->filled($src->read($this->pending, $want, $until));
     }
 
+    /**
+     * A read's outcome: no bytes is nothing yet, and the peer's close is remembered.
+     */
     private function filled(result<usize?, Error> $got) : result<usize?, Error>
     {
-        if ($got->has_value()) {
-            usize? $none = null;
-            usize? $read = $got->unwrap();
-            usize $n = guard $read else {
-                return .ok($none);
-            }
-            if ($n == 0) {
-                return .ok($none);
+        if (!$got->has_value()) {
+            if ($got->failure()->ended()) {
+                $this->ended = true;
             }
             return $got;
         }
-
-        Error $e = $got->failure();
-        bool $eof = match ($e) {
-            Error::eof => true,
-            else => false,
-        };
-        if ($eof) {
-            $this->ended = true;
+        if (($got->unwrap() ?? 0) == 0) {
+            return .ok(null);
         }
         return $got;
     }

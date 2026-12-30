@@ -52,14 +52,15 @@ public class Listener : Pollable
         if ($at->family != Family::unix) {
             return Listener::listen($at, $options);
         }
-        guard unixPath($at) else ($e) {
-            return .error($e);
-        }
+        try unixPath($at);
 
         result<Listener, Error> $first = Listener::listen($at, $options);
         if (!$first->has_value()) {
-            Error $e = $first->failure();
-            if ($e->name() != 'addressInUse' || !Listener::stale($at)) {
+            bool $taken = match ($first->failure()) {
+                Error::addressInUse($s) => true,
+                else => false,
+            };
+            if (!$taken || !Listener::stale($at)) {
                 return $first;
             }
             $first = Listener::listen($at, $options);
@@ -127,9 +128,7 @@ public class Listener : Pollable
      */
     public static function bind(host: const string& $host, uint16 $port, ListenOptions $options = ListenOptions()) : result<Listener, Error>
     {
-        array<Address> $addrs = guard lookup($host, $port, passive: true) else ($e) {
-            return .error($e);
-        }
+        array<Address> $addrs = try lookup($host, $port, passive: true);
 
         Error $last = .invalid("{$host} has no address to listen on");
         foreach ($addrs as $a) {
@@ -167,7 +166,6 @@ public class Listener : Pollable
      */
     private function next(Deadline? $by) : result<Stream?, Error>
     {
-        Stream? $none = null;
         // what the backend answers when nobody connected: a wait that ran out, or a try too early
         int64 $quiet = TCP_AGAIN;
         if ($by != null) {
@@ -191,7 +189,7 @@ public class Listener : Pollable
             bool $closed = $this->leave();
 
             if ($fd == $quiet && !$closed) {
-                return .ok($none);
+                return .ok(null);
             }
             result<Stream?, Error> $got = $this->adopted($fd, $peer, $err, $closed);
             // null: that connection died on the way in, and another may come (or wait) behind it
@@ -269,7 +267,6 @@ public class Listener : Pollable
      */
     private function adopted(int64 $fd, const tcp_addr& $peer, const tcp_err& $err, bool $closed) : result<Stream?, Error>
     {
-        Stream? $none = null;
         if ($fd < 0) {
             return .error(outcome(.accept, $fd, $err, $closed));
         }
@@ -289,11 +286,10 @@ public class Listener : Pollable
         if (!$made->has_value()) {
             Error $e = $made->failure();
             return match ($e) {
-                Error::reset($sys) => .ok($none),
+                Error::reset($sys) => .ok(null),
                 else => .error($e),
             };
         }
-        Stream? $got = $made->unwrap();
-        return .ok($got);
+        return .ok($made->unwrap());
     }
 }

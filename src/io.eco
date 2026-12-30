@@ -70,9 +70,7 @@ public function readExactly<S : Source>(S $src, string& $into, usize $n, Deadlin
         if ($ask > READ_BIG) {
             $ask = READ_BIG;
         }
-        usize? $got = guard $src->read($into, $ask, $by) else ($e) {
-            return .error($e);
-        }
+        usize? $got = try $src->read($into, $ask, $by);
         if ($got == null || ($into->size() < $want && $by->passed())) {
             return .error(.timeout);
         }
@@ -96,17 +94,12 @@ public function readAll<S : Source>(S $src, string& $into, max: usize $max, Dead
         result<usize?, Error> $got = $src->read($into, $ask, $by);
         if (!$got->has_value()) {
             Error $e = $got->failure();
-            bool $ended = match ($e) {
-                Error::eof => true,
-                else => false,
-            };
-            if ($ended) {
+            if ($e->ended()) {
                 return .ok;
             }
             return .error($e);
         }
-        usize? $read = $got->unwrap();
-        usize $n = guard $read else {
+        usize $n = guard $got->unwrap() else {
             return .error(.timeout);
         }
         $added = $added + $n;

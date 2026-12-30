@@ -25,3 +25,12 @@ internal const uint8 LOWER_A = 97;
 internal const uint8 LOWER_F = 102;
 internal const uint8 LOWER_X = 120;
 internal const uint8 LOWER_Z = 122;
+
+/**
+ * An ASCII digit.
+ */
+#[inline]
+internal function digitByte(uint8 $c) : bool
+{
+    return $c >= DIGIT_0 && $c <= DIGIT_9;
+}

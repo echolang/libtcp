@@ -1,5 +1,5 @@
 /*
- * A frame echo server on one thread: libtcp's Poller, frame::Reader::pull and
+ * A frame echo server on one thread: libtcp's Poller, frame::Reader::tryRead and
  * Outbox. `echoc run` here, then connect with any frame client.
  */
 

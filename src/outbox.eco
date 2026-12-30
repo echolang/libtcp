@@ -6,7 +6,7 @@
 namespace tcp;
 
 // the most an outbox owes unless told otherwise
-internal const usize OUTBOX_LIMIT = 16 * 1024 * 1024;
+public const usize OUTBOX_LIMIT = 16 * 1024 * 1024;
 
 public class Outbox
 {
@@ -34,9 +34,7 @@ public class Outbox
      */
     public function push(const string& $bytes) : status<Error>
     {
-        guard $this->room($bytes->size()) else ($e) {
-            return .error($e);
-        }
+        try $this->room($bytes->size());
         $this->queue->append($bytes);
         return .ok;
     }
@@ -50,9 +48,7 @@ public class Outbox
         if ($body->size() > usize::max() - $head->size()) {
             return .error(.tooLarge(usize::max() as uint64));
         }
-        guard $this->room($head->size() + $body->size()) else ($e) {
-            return .error($e);
-        }
+        try $this->room($head->size() + $body->size());
         $this->queue->append($head);
         $this->queue->append($body);
         return .ok;
@@ -89,9 +85,7 @@ public class Outbox
      */
     public function flush<S : Sink>(S $dst) : status<Error>
     {
-        bool $clear = guard $dst->tryFlush() else ($e) {
-            return .error($e);
-        }
+        bool $clear = try $dst->tryFlush();
         if (!$clear) {
             // what the sink holds goes first: anything written behind it would wait anyway
             $this->held = true;
@@ -99,9 +93,7 @@ public class Outbox
         }
 
         while ($this->sent < $this->queue->size()) {
-            usize? $put = guard $dst->tryWrite($this->queue, $this->sent) else ($e) {
-                return .error($e);
-            }
+            usize? $put = try $dst->tryWrite($this->queue, $this->sent);
             usize $n = guard $put else {
                 break;
             }
@@ -121,9 +113,7 @@ public class Outbox
             $this->sent = 0;
         }
 
-        bool $drained = guard $dst->tryFlush() else ($e) {
-            return .error($e);
-        }
+        bool $drained = try $dst->tryFlush();
         $this->held = !$drained;
         return .ok;
     }

@@ -12,6 +12,8 @@ use std::time;
 // why a local address and a unix socket do not go together, wherever either side is one
 internal const string LOCAL_NOT_UNIX = 'a local address binds a TCP connect, not a unix socket';
 
+internal const string PORT_NEEDED = 'a connect needs a port: 1..65535';
+
 /**
  * Which side of a stream a `shutdown` closes.
  */
@@ -69,17 +71,9 @@ public class Stream : Source, Sink, Pollable, Link
      */
     public static function connect(const Address& $to, Deadline $by, StreamOptions $options = StreamOptions()) : result<Stream, Error>
     {
-        if ($to->family == Family::unix) {
-            guard unixPath($to) else ($e) {
-                return .error($e);
-            }
-        } else if ($to->port == 0) {
-            return .error(.invalid('a connect needs a port: 1..65535'));
-        }
+        try Stream::connectable($to);
 
-        tcp_addr $from = guard Stream::localFor($to, $options) else ($e) {
-            return .error($e);
-        }
+        tcp_addr $from = try Stream::localFor($to, $options);
         tcp_addr $raw = $to->raw();
         tcp_err $err = tcp_err();
         int64 $fd = tcp_connect(&$raw, &$from, $by->ms(), &$err);
@@ -99,17 +93,9 @@ public class Stream : Source, Sink, Pollable, Link
      */
     public static function start(const Address& $to, StreamOptions $options = StreamOptions()) : result<Connecting, Error>
     {
-        if ($to->family == Family::unix) {
-            guard unixPath($to) else ($e) {
-                return .error($e);
-            }
-        } else if ($to->port == 0) {
-            return .error(.invalid('a connect needs a port: 1..65535'));
-        }
+        try Stream::connectable($to);
 
-        tcp_addr $from = guard Stream::localFor($to, $options) else ($e) {
-            return .error($e);
-        }
+        tcp_addr $from = try Stream::localFor($to, $options);
         tcp_addr $raw = $to->raw();
         tcp_err $err = tcp_err();
         int32 $done = 0;
@@ -133,16 +119,12 @@ public class Stream : Source, Sink, Pollable, Link
     public static function connect(host: const string& $host, uint16 $port, Deadline $by, StreamOptions $options = StreamOptions(), stagger: time::duration $stagger = time::duration::millis(250)) : result<Stream, Error>
     {
         if ($port == 0) {
-            return .error(.invalid('a connect needs a port: 1..65535'));
+            return .error(.invalid(PORT_NEEDED));
         }
         // checked before the lookup: a unix one fails at once, and with its own reason
-        Address? $bound = guard Stream::boundTcp($options) else ($e) {
-            return .error($e);
-        }
+        Address? $bound = try Stream::boundTcp($options);
 
-        array<Address> $addrs = guard resolve($host, $port, $by) else ($e) {
-            return .error($e);
-        }
+        array<Address> $addrs = try resolve($host, $port, $by);
         Address $local = guard $bound else {
             return connectAll($addrs, $by, $options, $stagger);
         }
@@ -223,9 +205,7 @@ public class Stream : Source, Sink, Pollable, Link
      */
     public static function pair(Deadline $by) : result<StreamPair, Error>
     {
-        Listener $l = guard Listener::bind(Address(loopback: 0)) else ($e) {
-            return .error($e);
-        }
+        Listener $l = try Listener::bind(Address(loopback: 0));
         Stream $client = guard Stream::connect($l->local, $by) else ($e) {
             $l->close();
             return .error($e);
@@ -284,20 +264,14 @@ public class Stream : Source, Sink, Pollable, Link
         bool $tcp = $this->peer->family != Family::unix;
         // off is how the OS hands a socket over: only on costs a call
         if ($tcp && $options->noDelay) {
-            guard $this->noDelay(true) else ($e) {
-                return .error($e);
-            }
+            try $this->noDelay(true);
         }
         time::duration? $idle = $options->keepAlive;
         if ($tcp && $idle != null) {
-            guard $this->keepAlive($idle) else ($e) {
-                return .error($e);
-            }
+            try $this->keepAlive($idle);
         }
         if ($options->sendBuffer > 0 || $options->receiveBuffer > 0) {
-            guard $this->buffers(send: $options->sendBuffer, receive: $options->receiveBuffer) else ($e) {
-                return .error($e);
-            }
+            try $this->buffers(send: $options->sendBuffer, receive: $options->receiveBuffer);
         }
         return .ok;
     }
@@ -380,15 +354,18 @@ public class Stream : Source, Sink, Pollable, Link
      */
     public function trySendFile(int32 $file, uint64 $offset, uint64 $count) : result<usize?, Error>
     {
-        guard $this->writable() else ($e) {
-            return .error($e);
-        }
+        try $this->writable();
         if (!$this->gate->enter()) {
             return .error(.closed);
         }
 
+        // any count is fine, the rest of the file too: one call sends a part of it anyway
+        uint64 $most = std::math::MAX_INT64 as uint64;
+        if ($count < $most) {
+            $most = $count;
+        }
         tcp_err $err = tcp_err();
-        int64 $put = tcp_send_file($this->fd, $file, $offset as int64, $count as int64, &$err);
+        int64 $put = tcp_send_file($this->fd, $file, $offset as int64, $most as int64, &$err);
         bool $closed = $this->leave();
 
         return $this->sent($put, $err, $closed);
@@ -417,9 +394,7 @@ public class Stream : Source, Sink, Pollable, Link
      */
     public function wait(Interest $want, Deadline $by) : result<bool, Error>
     {
-        Interest $open = guard $this->waitable($want) else ($e) {
-            return .error($e);
-        }
+        Interest $open = try $this->waitable($want);
         if (!$this->gate->enter()) {
             return .error(.closed);
         }
@@ -478,8 +453,7 @@ public class Stream : Source, Sink, Pollable, Link
         bool $read = $which != Direction::write && !$this->gate->has(GATE_READ_SHUT);
         bool $write = $which != Direction::read && !$this->gate->has(GATE_WRITE_SHUT);
         if (!$read && !$write) {
-            bool $gone = $this->leave();
-            if ($gone) {
+            if ($this->leave()) {
                 return .error(.closed);
             }
             return .ok;
@@ -642,14 +616,10 @@ public class Stream : Source, Sink, Pollable, Link
     public function buffers(send: usize $send, receive: usize $receive) : status<Error>
     {
         if ($send > 0) {
-            guard $this->option(TCP_OPT_SEND_BUFFER, $send as int64) else ($e) {
-                return .error($e);
-            }
+            try $this->option(TCP_OPT_SEND_BUFFER, $send as int64);
         }
         if ($receive > 0) {
-            guard $this->option(TCP_OPT_RECV_BUFFER, $receive as int64) else ($e) {
-                return .error($e);
-            }
+            try $this->option(TCP_OPT_RECV_BUFFER, $receive as int64);
         }
         return .ok;
     }
@@ -743,15 +713,11 @@ public class Stream : Source, Sink, Pollable, Link
 
     private function tryGather(const string& $head, const string& $body, usize $from) : result<usize?, Error>
     {
-        guard $this->writable() else ($e) {
-            return .error($e);
-        }
+        try $this->writable();
         usize $headSize = $head->size();
         usize $total = $headSize + $body->size();
         if ($from >= $total) {
-            usize $zero = 0;
-            usize? $nothing = $zero;
-            return .ok($nothing);
+            return .ok(0);
         }
         if (!$this->gate->enter()) {
             return .error(.closed);
@@ -775,21 +741,17 @@ public class Stream : Source, Sink, Pollable, Link
     private function sent(int64 $put, const tcp_err& $err, bool $closed) : result<usize?, Error>
     {
         if ($put >= 0) {
-            usize? $n = $put as usize;
-            return .ok($n);
+            return .ok($put as usize);
         }
         if ($put == TCP_AGAIN && !$closed) {
-            usize? $none = null;
-            return .ok($none);
+            return .ok(null);
         }
         return .error(outcome(.write, $put, $err, $closed));
     }
 
     private function gather(const string& $head, const string& $body, Deadline $by) : status<Error>
     {
-        guard $this->writable() else ($e) {
-            return .error($e);
-        }
+        try $this->writable();
         usize $headSize = $head->size();
         usize $total = $headSize + $body->size();
         if ($total == 0) {
@@ -837,9 +799,7 @@ public class Stream : Source, Sink, Pollable, Link
     private function receive(string& $into, usize $most, Deadline? $by) : result<usize?, Error>
     {
         if ($most == 0) {
-            usize $zero = 0;
-            usize? $nothing = $zero;
-            return .ok($nothing);
+            return .ok(0);
         }
         if (!$this->gate->enter()) {
             return .error(.closed);
@@ -893,14 +853,26 @@ public class Stream : Source, Sink, Pollable, Link
     {
         if ($got > 0) {
             $into->commit($got as usize);
-            usize? $n = $got as usize;
-            return .ok($n);
+            return .ok($got as usize);
         }
         if ($got == $quiet && !$closed) {
-            usize? $none = null;
-            return .ok($none);
+            return .ok(null);
         }
         return .error(outcome(.read, $got, $err, $closed));
+    }
+
+    /**
+     * `.invalid` unless `$to` is something to connect to: a unix path that fits, or a port.
+     */
+    private static function connectable(const Address& $to) : status<Error>
+    {
+        if ($to->family == Family::unix) {
+            return unixPath($to);
+        }
+        if ($to->port == 0) {
+            return .error(.invalid(PORT_NEEDED));
+        }
+        return .ok;
     }
 
     /**
@@ -910,9 +882,7 @@ public class Stream : Source, Sink, Pollable, Link
      */
     private static function localFor(const Address& $to, const StreamOptions& $options) : result<tcp_addr, Error>
     {
-        Address? $bound = guard Stream::boundTcp($options) else ($e) {
-            return .error($e);
-        }
+        Address? $bound = try Stream::boundTcp($options);
         Address $local = guard $bound else {
             return .ok(tcp_addr());
         }
@@ -930,14 +900,13 @@ public class Stream : Source, Sink, Pollable, Link
      */
     private static function boundTcp(const StreamOptions& $options) : result<Address?, Error>
     {
-        Address? $bound = $options->local;
-        if ($bound != null) {
-            Address $local = guard $bound;
-            if ($local->family == Family::unix) {
-                return .error(.invalid(LOCAL_NOT_UNIX));
-            }
+        Address $local = guard $options->local else {
+            return .ok(null);
         }
-        return .ok($bound);
+        if ($local->family == Family::unix) {
+            return .error(.invalid(LOCAL_NOT_UNIX));
+        }
+        return .ok($local);
     }
 
     /**

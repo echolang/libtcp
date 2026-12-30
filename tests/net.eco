@@ -167,7 +167,7 @@ test tcp_a_name_that_does_not_resolve_fails_at_once
     expect($bind == 'resolve', "listening on an unknown name is a resolve error, not {$bind}");
     string $connect = failed(tcp::Stream::connect(host: 'no-such-host.invalid', 80, ms(1000)));
     expect($connect == 'resolve', "connecting to an unknown name is a resolve error, not {$connect}");
-    string $message = match (tcp::resolve('no-such-host.invalid', 80)) {
+    string $message = match (tcp::resolve('no-such-host.invalid', 80, ms(10000))) {
         .error($e) => $e->message(),
         else => '',
     };

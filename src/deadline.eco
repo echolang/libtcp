@@ -37,14 +37,17 @@ public struct Deadline
         $this->at = time::instant::now() + time::duration::millis($ms);
     }
 
+    private constructor(until: time::instant? $at)
+    {
+        $this->at = $at;
+    }
+
     /**
      * A deadline that never passes: the call waits as long as it takes.
      */
     public static function never() : Deadline
     {
-        Deadline $d = Deadline(at: time::instant::now());
-        $d->at = null;
-        return $d;
+        return Deadline(until: null);
     }
 
     /**
@@ -75,19 +78,16 @@ public struct Deadline
      */
     public const function remaining() : time::duration?
     {
-        time::duration? $none = null;
         time::instant $at = guard $this->at else {
-            return $none;
+            return null;
         }
 
         time::instant $now = time::instant::now();
         if ($at <= $now) {
-            time::duration? $zero = time::duration::zero();
-            return $zero;
+            return time::duration::zero();
         }
 
-        time::duration? $left = $at - $now;
-        return $left;
+        return $at - $now;
     }
 
     /**
@@ -96,12 +96,10 @@ public struct Deadline
      */
     internal const function ms() : int32
     {
-        time::duration? $rest = $this->remaining();
-        if ($rest == null) {
+        time::duration $left = guard $this->remaining() else {
             return -1;
         }
 
-        time::duration $left = guard $rest;
         return waitMs($left->as_secs(), $left->subsec_nanos());
     }
 

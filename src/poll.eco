@@ -141,7 +141,7 @@ internal struct Watchers
         thread::locked<array<Poller>> $held = $this->pollers->lock();
         foreach (0 .. $held->value->count() as $i) {
             if ($held->value[$i]->handle() == $p->handle()) {
-                Poller $gone = $held->value->pluck($i);
+                $held->value->pluck($i);
                 return;
             }
         }
@@ -194,9 +194,7 @@ public class Poller
 
     public static function open() : result<Poller, Error>
     {
-        Waker $waker = guard Waker::open() else ($e) {
-            return .error($e);
-        }
+        Waker $waker = try Waker::open();
         tcp_err $err = tcp_err();
         int64 $fd = tcp_poll_open(&$err);
         if ($fd < 0) {
@@ -204,9 +202,7 @@ public class Poller
         }
 
         Poller $p = Poller($fd, $waker);
-        guard $p->control(TCP_POLL_ADD, $waker->handle(), POLL_WAKE, TCP_EV_READ, .level) else ($e) {
-            return .error($e);
-        }
+        try $p->control(TCP_POLL_ADD, $waker->handle(), POLL_WAKE, TCP_EV_READ, .level);
         return .ok($p);
     }
 
@@ -216,9 +212,7 @@ public class Poller
      */
     public function add<T : Pollable>(const T& $source, uint64 $token, Interest $interest, Trigger $trigger = .level) : status<Error>
     {
-        guard $this->register(TCP_POLL_ADD, $source->closed(), $source->handle(), $token, $interest->wire(), $trigger) else ($e) {
-            return .error($e);
-        }
+        try $this->register(TCP_POLL_ADD, $source->closed(), $source->handle(), $token, $interest->wire(), $trigger);
         $source->watched($this);
         return .ok;
     }
@@ -236,9 +230,7 @@ public class Poller
      */
     public function add(link: const Link& $source, uint64 $token, Interest $interest, Trigger $trigger = .level) : status<Error>
     {
-        guard $this->register(TCP_POLL_ADD, $source->closed(), $source->handle(), $token, $interest->wire(), $trigger) else ($e) {
-            return .error($e);
-        }
+        try $this->register(TCP_POLL_ADD, $source->closed(), $source->handle(), $token, $interest->wire(), $trigger);
         $source->watched($this);
         return .ok;
     }
@@ -259,9 +251,7 @@ public class Poller
         if ($source->closed()) {
             return .error(.closed);
         }
-        guard $this->control(TCP_POLL_REMOVE, $source->handle(), 0, TCP_EV_READ, .level) else ($e) {
-            return .error($e);
-        }
+        try $this->control(TCP_POLL_REMOVE, $source->handle(), 0, TCP_EV_READ, .level);
         $source->unwatched($this);
         return .ok;
     }
@@ -296,9 +286,7 @@ public class Poller
         if ($source->closed()) {
             return .error(.closed);
         }
-        guard $this->control(TCP_POLL_REMOVE, $source->handle(), 0, TCP_EV_READ, .level) else ($e) {
-            return .error($e);
-        }
+        try $this->control(TCP_POLL_REMOVE, $source->handle(), 0, TCP_EV_READ, .level);
         $source->unwatched($this);
         return .ok;
     }
@@ -318,7 +306,7 @@ public class Poller
      */
     internal function forget(int64 $handle) : void
     {
-        status<Error> $removed = $this->control(TCP_POLL_REMOVE, $handle, 0, TCP_EV_READ, .level);
+        $this->control(TCP_POLL_REMOVE, $handle, 0, TCP_EV_READ, .level);
     }
 
     /**

@@ -115,20 +115,19 @@ test tcp_addresses_compare_and_key_a_map
 
 test tcp_a_numeric_host_resolves_to_itself
 {
-    array<tcp::Address> $got = guard tcp::resolve('127.0.0.1', 7) else ($e) {
+    array<tcp::Address> $got = guard tcp::resolve('127.0.0.1', 7, ms(10000)) else ($e) {
         die("resolve: {$e}");
     }
     assert($got->count() == 1, 'one address');
     assert($got[0] == tcp::Address(loopback: 7), 'the one it names');
-    expect(failed(tcp::resolve('', 7)) == 'invalid', 'an empty host is invalid');
+    expect(failed(tcp::resolve('', 7, ms(10000))) == 'invalid', 'an empty host is invalid');
 }
 
 test tcp_a_nul_byte_never_reaches_c
 {
     // C stops at the first NUL: this would pass a check on '.example.com' and resolve localhost
     string $host = "localhost\0.example.com";
-    expect(failed(tcp::resolve($host, 80)) == 'invalid', 'a host name with a NUL is refused');
-    expect(failed(tcp::resolve($host, 80, ms(2000))) == 'invalid', 'by the deadline-bound lookup too');
+    expect(failed(tcp::resolve($host, 80, ms(10000))) == 'invalid', 'a host name with a NUL is refused');
     expect(failed(tcp::Stream::connect(host: $host, 80, ms(2000))) == 'invalid', 'and by a connect to a name');
     expect(failed(tcp::Listener::bind(host: $host, 0)) == 'invalid', 'and by a bind to a name');
     expect(failed(tcp::Address::parse("127.0.0.1\0junk", 80)) == 'invalid', 'a numeric address with a NUL too');
@@ -167,17 +166,16 @@ test tcp_ipv4_shorthands_are_refused_on_every_os
 
 test tcp_a_lookup_refuses_ipv4_shorthands_as_names
 {
-    expect(failed(tcp::resolve('2130706433', 80)) == 'invalid', 'one number');
-    expect(failed(tcp::resolve('0177.0.0.1', 80)) == 'invalid', 'octal to some');
-    expect(failed(tcp::resolve('127.1', 80)) == 'invalid', 'two parts');
-    expect(failed(tcp::resolve('0x7f.0x1', 80)) == 'invalid', 'hex');
-    expect(failed(tcp::resolve('127.0.0.1.', 80)) == 'invalid', 'a trailing dot');
-    expect(failed(tcp::resolve('2130706433', 80, ms(5000))) == 'invalid', 'with a deadline too');
+    expect(failed(tcp::resolve('2130706433', 80, ms(10000))) == 'invalid', 'one number');
+    expect(failed(tcp::resolve('0177.0.0.1', 80, ms(10000))) == 'invalid', 'octal to some');
+    expect(failed(tcp::resolve('127.1', 80, ms(10000))) == 'invalid', 'two parts');
+    expect(failed(tcp::resolve('0x7f.0x1', 80, ms(10000))) == 'invalid', 'hex');
+    expect(failed(tcp::resolve('127.0.0.1.', 80, ms(10000))) == 'invalid', 'a trailing dot');
 
     expect(tcp::endsInNumber('cafe.be') == false, 'hex letters in a name');
     expect(tcp::endsInNumber('1.example.com') == false, 'a number up front');
     expect(tcp::endsInNumber('example.0x') == true, 'an empty hex number');
-    array<tcp::Address> $lo = guard tcp::resolve('127.0.0.1', 80) else ($e) {
+    array<tcp::Address> $lo = guard tcp::resolve('127.0.0.1', 80, ms(10000)) else ($e) {
         die("resolve: {$e}");
     }
     expect($lo->count() == 1 && $lo[0]->host() == '127.0.0.1', 'a dotted quad still resolves to itself');

@@ -121,8 +121,9 @@ public enum Error
     case os(SysError $sys);
 
     /**
-     * A message over a reader's `max`: a length that announces more, or that many bytes without
-     * the delimiter. Refused before it is buffered, so a peer cannot grow a reader without end.
+     * More bytes than a limit allows: a message over a reader's `max`, a push past an outbox's
+     * `limit`, or a `readAll` past its `max`. A reader refuses before it buffers, so a peer cannot
+     * grow it without end.
      */
     case tooLarge(uint64 $size);
 
@@ -153,7 +154,7 @@ public enum Error
             Error::resolve($host, $m) => "resolve {$host}: {$m}",
             Error::invalid($why) => $why,
             Error::os($s) => sysText($s),
-            Error::tooLarge($size) => "a message of {$size} bytes is over the reader's limit",
+            Error::tooLarge($size) => "a message of {$size} bytes is over the limit",
             Error::unsupported => 'this file cannot be sent from the disk',
             Error::layer($why) => $why,
         };
@@ -184,6 +185,18 @@ public enum Error
     }
 
     /**
+     * True for `eof`: the peer closed its side cleanly, which ends a conversation as often as it
+     * breaks one.
+     */
+    public const function ended() : bool
+    {
+        return match ($this) {
+            Error::eof => true,
+            else => false,
+        };
+    }
+
+    /**
      * True when the peer is gone: it closed (`eof`) or the connection was reset. Nothing more
      * will come from it, and nothing sent will reach it.
      */
@@ -201,31 +214,15 @@ public enum Error
      */
     public const function sys() : SysError?
     {
-        SysError? $none = null;
-        // two matches, never a payload into a nullable inside one: echoc 0.8 miscompiles that
-        bool $has = match ($this) {
-            Error::refused($s) => true,
-            Error::reset($s) => true,
-            Error::unreachable($s) => true,
-            Error::addressInUse($s) => true,
-            Error::tooManyFiles($s) => true,
-            Error::os($s) => true,
-            else => false,
-        };
-        if (!$has) {
-            return $none;
-        }
-        SysError $sys = match ($this) {
+        return match ($this) {
             Error::refused($s) => $s,
             Error::reset($s) => $s,
             Error::unreachable($s) => $s,
             Error::addressInUse($s) => $s,
             Error::tooManyFiles($s) => $s,
             Error::os($s) => $s,
-            else => SysError(.read, 0, ''),
+            else => null,
         };
-        SysError? $found = $sys;
-        return $found;
     }
 }
 

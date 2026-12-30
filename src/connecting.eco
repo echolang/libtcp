@@ -43,7 +43,6 @@ public class Connecting : Pollable
      */
     public function tryFinish() : result<Stream?, Error>
     {
-        Stream? $none = null;
         if ($this->fd < 0) {
             return .error(.closed);
         }
@@ -51,7 +50,7 @@ public class Connecting : Pollable
             tcp_err $err = tcp_err();
             int32 $rc = tcp_connect_finish($this->fd, &$err);
             if (($rc as int64) == TCP_AGAIN) {
-                return .ok($none);
+                return .ok(null);
             }
             if ($rc < 0) {
                 return .error(failure(.connect, $err));
@@ -62,15 +61,12 @@ public class Connecting : Pollable
         int64 $fd = $this->fd;
         $this->fd = -1;
         array<Poller> $pollers = $this->watchers->take();
-        Stream $s = guard Stream::adopt($fd, $this->to, $this->options, .connect) else ($e) {
-            return .error($e);
-        }
+        Stream $s = try Stream::adopt($fd, $this->to, $this->options, .connect);
         // the registration carried over with the socket: the stream keeps who watches it now
         foreach ($pollers as const &$p) {
             $s->watched($p);
         }
-        Stream? $made = $s;
-        return .ok($made);
+        return .ok($s);
     }
 
     /**
@@ -132,9 +128,7 @@ internal function connectAll(const array<Address>& $addrs, Deadline $by, StreamO
     }
 
     array<Address> $order = interleave($addrs);
-    Poller $poller = guard Poller::open() else ($e) {
-        return .error($e);
-    }
+    Poller $poller = try Poller::open();
     // an attempt's token is its index here
     array<Connecting> $racing = array<Connecting>();
     array<Event> $events = array<Event>();
@@ -188,24 +182,29 @@ internal function connectAll(const array<Address>& $addrs, Deadline $by, StreamO
                 continue;
             }
             result<Stream?, Error> $outcome = $c->tryFinish();
-            if (!$outcome->has_value()) {
-                $last = $outcome->failure();
-                status<Error> $removed = $poller->remove($c);
-                $c->close();
-                $alive = $alive - 1;
-                // a failure starts the next attempt now, not on its turn
-                $nextStart = time::instant::now();
-                continue;
-            }
-            Stream? $won = $outcome->unwrap();
-            if ($won == null) {
+            if ($outcome->has_value()) {
+                Stream? $won = $outcome->unwrap();
+                if ($won != null) {
+                    Stream $s = guard $won;
+                    $poller->remove($s);
+                    abandon($poller, $racing);
+                    return .ok($s);
+                }
                 status<Error> $rearmed = $poller->modify($c, $ev->token, .write, .oneshot);
-                continue;
+                if ($rearmed->has_value()) {
+                    continue;
+                }
+                // nothing would report it any more: as good as failed
+                $last = $rearmed->failure();
+            } else {
+                $last = $outcome->failure();
             }
-            Stream $s = guard $won;
-            status<Error> $left = $poller->remove($s);
-            abandon($poller, $racing);
-            return .ok($s);
+
+            $poller->remove($c);
+            $c->close();
+            $alive = $alive - 1;
+            // a failure starts the next attempt now, not on its turn
+            $nextStart = time::instant::now();
         }
     }
 }
@@ -217,7 +216,7 @@ internal function abandon(Poller $poller, array<Connecting>& $racing) : void
 {
     foreach ($racing as $c) {
         if (!$c->closed()) {
-            status<Error> $removed = $poller->remove($c);
+            $poller->remove($c);
             $c->close();
         }
     }

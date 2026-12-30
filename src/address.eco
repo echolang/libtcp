@@ -104,9 +104,7 @@ public struct Address
         if ($ip->empty()) {
             return .error(.invalid('an address is needed: 0.0.0.0 or :: for every interface'));
         }
-        guard noNul($ip, 'an address') else ($e) {
-            return .error($e);
-        }
+        try noNul($ip, 'an address');
         if (!plainNumeric($ip)) {
             return .error(.invalid("not a numeric address: {$ip}"));
         }
@@ -133,9 +131,7 @@ public struct Address
     {
         if ($text->starts('unix:')) {
             Address $u = Address(unix: $text->sub(5, $text->size() - 5));
-            guard unixPath($u) else ($e) {
-                return .error($e);
-            }
+            try unixPath($u);
             return .ok($u);
         }
 
@@ -165,9 +161,7 @@ public struct Address
             return .error(.invalid("not a port 0..65535: {$digits}"));
         }
 
-        Address $a = guard Address::parse($host, $port) else ($e) {
-            return .error($e);
-        }
+        Address $a = try Address::parse($host, $port);
         if ($bracketed && $a->family != Family::v6) {
             return .error(.invalid("brackets are for an IPv6 address: {$text}"));
         }
@@ -298,19 +292,24 @@ internal function plainNumeric(const string& $ip) : bool
     if ($end + 1 == $ip->size()) {
         return false;
     }
-    usize $tail = 0;
-    usize $i = 0;
-    while ($i < $end) {
-        if ($ip->byte($i) == COLON) {
-            $tail = $i + 1;
-        }
-        $i = $i + 1;
-    }
+    usize $tail = afterLast($ip, COLON, $end);
     string $last = $ip->sub($tail, $end - $tail);
     if ($last->find('.') == $last->size()) {
         return true;
     }
     return dottedQuad($last);
+}
+
+/**
+ * Where what follows the last `$sep` before `$end` starts: 0 when there is none.
+ */
+internal function afterLast(const string& $text, uint8 $sep, usize $end) : usize
+{
+    usize $at = $end;
+    while ($at > 0 && $text->byte($at - 1) != $sep) {
+        $at = $at - 1;
+    }
+    return $at;
 }
 
 /**
@@ -322,14 +321,7 @@ internal function endsInNumber(const string& $host) : bool
     if ($end > 0 && $host->byte($end - 1) == DOT) {
         $end = $end - 1;
     }
-    usize $start = 0;
-    usize $i = 0;
-    while ($i < $end) {
-        if ($host->byte($i) == DOT) {
-            $start = $i + 1;
-        }
-        $i = $i + 1;
-    }
+    usize $start = afterLast($host, DOT, $end);
     if ($start == $end || $host->find(':') != $host->size()) {
         return false;
     }
@@ -341,9 +333,8 @@ internal function endsInNumber(const string& $host) : bool
     }
     while ($at < $end) {
         uint8 $b = $host->byte($at);
-        bool $digit = $b >= DIGIT_0 && $b <= DIGIT_9;
         bool $hexLetter = ($b >= LOWER_A && $b <= LOWER_F) || ($b >= UPPER_A && $b <= UPPER_F);
-        if (!$digit && !($hex && $hexLetter)) {
+        if (!digitByte($b) && !($hex && $hexLetter)) {
             return false;
         }
         $at = $at + 1;
@@ -392,9 +383,8 @@ internal function dottedQuad(const string& $text) : bool
  */
 internal function portOf(const string& $digits) : uint16?
 {
-    uint16? $none = null;
     if ($digits->empty() || $digits->size() > 5) {
-        return $none;
+        return null;
     }
     usize $size = $digits->size();
     uint32 $n = 0;
@@ -407,13 +397,12 @@ internal function portOf(const string& $digits) : uint16?
         $i = $i + 1;
     }
     if ($i < $size) {
-        return $none;
+        return null;
     }
     if ($n > (std::math::MAX_UINT16 as uint32)) {
-        return $none;
+        return null;
     }
-    uint16? $port = $n as uint16;
-    return $port;
+    return $n as uint16;
 }
 
 operator (Address $l) == (Address $r) : bool
@@ -427,26 +416,16 @@ operator (Address $l) != (Address $r) : bool
 }
 
 /**
- * The addresses `$host` resolves to for `$port`, in the order the system prefers them. A numeric
- * host resolves to itself without a lookup. The lookup is not bounded by any deadline: resolve
- * on a thread of its own where a slow resolver must not stall the caller.
- */
-public function resolve(const string& $host, uint16 $port) : result<array<Address>, Error>
-{
-    return lookup($host, $port, passive: false);
-}
-
-/**
- * `resolve`, or with `passive` the addresses to listen on.
+ * The addresses `$host` resolves to for `$port`, in the order the system prefers them, or with
+ * `passive` the ones to listen on. A numeric host resolves to itself without a lookup. No deadline
+ * bounds it: `resolve` runs it on a thread of its own.
  */
 internal function lookup(const string& $host, uint16 $port, passive: bool $passive) : result<array<Address>, Error>
 {
     if ($host->empty()) {
         return .error(.invalid('a host is needed: 0.0.0.0 or :: for every interface'));
     }
-    guard noNul($host, 'a host name') else ($e) {
-        return .error($e);
-    }
+    try noNul($host, 'a host name');
     if (endsInNumber($host) && !dottedQuad($host)) {
         return .error(.invalid("not a host name, and not a dotted IPv4 address: {$host}"));
     }

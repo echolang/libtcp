@@ -79,20 +79,9 @@ public enum Error
      */
     public const function cause() : tcp::Error?
     {
-        tcp::Error? $none = null;
-        // two matches, never a payload into a nullable inside one: echoc 0.8 miscompiles that
-        bool $has = match ($this) {
-            Error::transport($c) => true,
-            else => false,
-        };
-        if (!$has) {
-            return $none;
-        }
-        tcp::Error $cause = match ($this) {
+        return match ($this) {
             Error::transport($c) => $c,
-            else => tcp::Error::closed,
+            else => null,
         };
-        tcp::Error? $found = $cause;
-        return $found;
     }
 }

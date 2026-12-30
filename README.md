@@ -77,20 +77,12 @@ tcp::Address $sock = tcp::Address(unix: '/tmp/app.sock');
 An empty host is refused. If you mean every interface, write `0.0.0.0` or `::`.
 
 ```echo
-array<tcp::Address> $addrs = guard tcp::resolve('example.com', 443) else ($e) {
-    die("{$e}");
-}
-```
-
-That lookup waits as long as DNS takes. A deadline needs the other `resolve`, which runs `getaddrinfo` on a thread of its own:
-
-```echo
 array<tcp::Address> $addrs = guard tcp::resolve('example.com', 443, tcp::Deadline(ms: 2000)) else ($e) {
     die("{$e}");
 }
 ```
 
-A lookup that outlives its deadline finishes on its thread and the answer is dropped. `Lookup::start` is the same thing when you want to poll for it, or have a `Poller` woken when it is in (`start($host, $port, notify: $poller)`). A numeric host starts no thread. At most 64 lookups run at once; past that, `start` fails.
+The lookup runs `getaddrinfo` on a thread of its own, so the deadline holds however slow DNS is. `tcp::Deadline::never()` waits as long as it takes. A lookup that outlives its deadline finishes on its thread and the answer is dropped. `Lookup::start` is the same thing when you want to poll for it, or have a `Poller` woken when it is in (`start($host, $port, notify: $poller)`). A numeric host starts no thread. At most 64 lookups run at once; past that, `start` fails.
 
 ## Deadlines
 
@@ -343,7 +335,7 @@ string? $body = guard $r->exactly($stream, $n as usize, tcp::Deadline(ms: 1000))
 };
 ```
 
-`exactly($n)` and `until($delim)` wait. `pullExactly` and `pullUntil` never wait: a reactor calls them until they answer null. Bytes read past a message stay buffered for the next one. `rest()` hands them over whole, to a TLS layer after a plaintext start.
+`exactly($n)` and `until($delim)` wait. `tryExactly` and `tryUntil` never wait: a reactor calls them until they answer null. Bytes read past a message stay buffered for the next one. `rest()` hands them over whole, to a TLS layer after a plaintext start.
 
 `window` is the same bytes as `peek`, without a copy. Valid until the reader next reads, skips, or takes.
 
@@ -366,7 +358,7 @@ string? $body = guard $frames->read($stream, tcp::Deadline(ms: 1000)) else ($e) 
 
 Prefix and body go in one gathered write, neither copied. `frame::push($out, $body)` queues the same pair on an `Outbox`. A body past `frame::MAX` (what a 4-byte prefix can announce) is `.tooLarge`, with nothing sent.
 
-`frame::Reader::pull` is the reactor form: call it until it answers null, then wait on the poller. Frames that arrived with the peer's close still come out first, then `.end`, or `.truncated` when the close cut a frame short.
+`frame::Reader::tryRead` is the reactor form: call it until it answers null, then wait on the poller. Frames that arrived with the peer's close still come out first, then `.end`, or `.truncated` when the close cut a frame short.
 
 `$idle` ends a conversation that delivers no whole frame for that long. Bytes trickling in do not count, so a peer that sends one byte a minute is still idle. `read` answers `.idle` itself. A reactor waits no later than its readers' earliest `idleAt()`, and a frame already in the socket still beats the limit.
 
@@ -388,12 +380,16 @@ guard tcp::http1::send($stream, $h, '', tcp::Deadline(ms: 1000)) else ($e) {
 }
 
 tcp::Reader $in = tcp::Reader(max: 65536);
-tcp::http1::Answer $a = guard tcp::http1::answer($stream, $in, tcp::Deadline(ms: 5000)) else ($e) {
+tcp::http1::Decoder $dec = tcp::http1::Decoder(method: 'GET');   // the request's method
+tcp::http1::Answer $a = guard tcp::http1::answer($stream, $in, $dec, tcp::Deadline(ms: 5000)) else ($e) {
     die("{$e}");
 }
 if ($a->status == 101 && $a->has('Upgrade', 'websocket')) {
     string $early = $in->rest();
     // the connection is the new protocol's now, starting with $early
+}
+string $body = guard tcp::http1::body($stream, $in, $dec, 1 << 20, tcp::Deadline(ms: 5000)) else ($e) {
+    die("{$e}");
 }
 ```
 
@@ -401,13 +397,13 @@ if ($a->status == 101 && $a->has('Upgrade', 'websocket')) {
 
 `answer` reads past interim 1xx answers to the final one, or to a `101`. The reader's `max` caps the head. Bytes past the head stay in the reader: after a `101`, `rest()` is the start of the protocol switched to. `parse` is the same reading for a head you already have.
 
-`body` reads the rest by the framing the head says (`Answer::framing`): none for 1xx, 204 and 304, chunked when the last transfer coding is, `Content-Length`, or up to the close. Chunks come out decoded and trailers are dropped. `$max` caps the body (`.tooLarge`), the reader's `max` caps the trailers, and a close partway through is `.truncated`. Do not call it for the answer to a HEAD or a 2xx to a CONNECT.
+`body` reads the rest by the framing the head says (`Answer::framing`): none for 1xx, 204 and 304, chunked when the last transfer coding is, `Content-Length`, or up to the close. Chunks come out decoded and trailers are dropped. `$max` caps the body (`.tooLarge`), the reader's `max` caps the trailers, and a close partway through is `.truncated`. The answer to a HEAD and a 2xx to a CONNECT have none: the decoder knows the method.
 
-These calls wait, and bytes past a body are dropped, so close the connection after one exchange. A reactor that keeps connections uses the `Decoder` instead.
+These calls wait. Bytes past a body stay in the reader, so a connection can carry the next request when `$dec->reusable()` says so: take a new decoder for it. A reactor drives the `Decoder` itself.
 
 ### Decoder
 
-The answer decoded as its bytes arrive, for a reactor. It never reads a socket and never waits: fill a `Reader` with `tryFill` when the poller says readable, then ask the decoder what those bytes complete.
+What `answer` and `body` drive, for a reactor to drive itself: the answer decoded as its bytes arrive. It never reads a socket and never waits: fill a `Reader` with `tryFill` when the poller says readable, then ask the decoder what those bytes complete.
 
 ```echo
 tcp::http1::Decoder $dec = tcp::http1::Decoder(method: 'GET');   // the request's method
@@ -477,6 +473,16 @@ An `Acceptor` makes a `Link` of an accepted `Stream`: `wrap` is where a TLS serv
 
 `Poller::share($listener, $token)` watches one listener from several pollers. On Linux a new connection wakes one of them; elsewhere it wakes all, and the ones too late find nothing to accept.
 
+## From 0.2 to 1.0
+
+- `http1::answer` and `http1::body` take a `Decoder` made with the request's method, one per request. `body` takes it in place of the `Answer`. Lengths that disagree now fail in `answer`, not in `body`.
+- `Reader::pullExactly` and `pullUntil` are `tryExactly` and `tryUntil`, and `frame::Reader::pull` is `tryRead`: every call that never waits starts with `try`.
+- `resolve($host, $port)` is gone. Give it a deadline, `tcp::Deadline::never()` for the old behaviour.
+- `frame::Reader::idle()` is the field `$idle`.
+- The fields of `http1::Answer` and `http1::Field` are `const`.
+- An empty delimiter for `Reader::until` is `.invalid`. It used to stop a debug build, and find empty messages for ever in a release build.
+- New: `Error::ended()` is true for `eof`.
+
 ## Working here
 
 ```bash
@@ -487,7 +493,7 @@ echoc run -m examples/reactor
 
 `echoc prove` checks the laws in `laws/`: facts that hold for every input, not only the ones a test picked. They cover the parts that are plain computation: wire integers read back as written, a frame never announces a cut length, nothing that passes as a token, a target or a field value holds a CR, LF or NUL, a port never wraps, a deadline never becomes a wait forever or a spin, and the gate's bits never run into each other. Sockets, pollers and what threads do to each other are the tests' job.
 
-The example is a frame echo server on one thread: a `Poller`, `frame::Reader::pull`, an `Outbox`. It runs for a couple of seconds, then the main thread stops it with `Poller::wake`.
+The example is a frame echo server on one thread: a `Poller`, `frame::Reader::tryRead`, an `Outbox`. It runs for a couple of seconds, then the main thread stops it with `Poller::wake`.
 
 ## License
 

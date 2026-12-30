@@ -1,5 +1,6 @@
 /**
- * An answer decoded as its bytes arrive, for a reactor: nothing here reads a socket or waits.
+ * An answer decoded as its bytes arrive: nothing here reads a socket or waits. A reactor drives it
+ * by hand; `answer` and `body` drive it for a caller that waits.
  * The caller fills a `tcp::Reader` (`tryFill` off a non-blocking stream, or `feed`) whenever
  * the poller says readable, then asks the decoder for what those bytes complete: the head once
  * it is all there, then the body in pieces of the caller's size. Bytes past the end of the
@@ -31,8 +32,8 @@ internal enum Stage
  * One answer's decoding state: a new decoder per request, made with the request's method, which
  * reads one head (past interim 1xx answers) and one body. Each time the poller says readable,
  * `tryFill` the reader, call `head` until it returns the answer, then `body` until it returns 0;
- * `.eof` from the fill goes to `eof`. Once `done`, `reusable` says whether the next request may go on the connection. Fed a
- * byte at a time or a megabyte at once, the outcome is the same.
+ * `.eof` from the fill goes to `eof`. Once `done`, `reusable` says whether the next request may go
+ * on the connection. Fed a byte at a time or a megabyte at once, the outcome is the same.
  */
 public struct Decoder
 {
@@ -78,7 +79,6 @@ public struct Decoder
      */
     public function head(tcp::Reader $in) : result<Answer?, Error>
     {
-        Answer? $none = null;
         if ($this->stage != Stage::head) {
             return .ok($this->answer);
         }
@@ -88,49 +88,54 @@ public struct Decoder
                 return .error(wrap($e));
             }
             string $raw = guard $got else {
-                return .ok($none);
+                return .ok(null);
             }
-            Answer $a = guard parse($raw) else ($e) {
-                return .error($e);
-            }
+            Answer $a = try parse($raw);
             if (interim($a)) {
                 continue;
             }
 
-            // a 101 has none already, like every 1xx
-            Framing $f = guard $a->framing() else ($e) {
-                return .error($e);
-            }
-            // a 2xx to a CONNECT has no body: the tunnel starts right after its head (RFC 9112 6.3)
-            bool $tunneled = $this->tunnel && $a->status >= 200 && $a->status < 300;
-            if ($this->bodiless || $tunneled) {
-                $f = .none;
-            }
-            bool $old = $raw->starts('HTTP/1.0 ');
-            // a Transfer-Encoding beside a Content-Length, or from HTTP/1.0, which has none: a proxy in
-            // between may see this answer end elsewhere, so nothing may follow it (RFC 9112 6.1, 6.3)
-            bool $unsure = $a->field('Transfer-Encoding') != null && ($old || $a->field('Content-Length') != null);
-            $this->last = $a->has('Connection', 'close') || ($old && !$a->has('Connection', 'keep-alive')) || $a->status == 101 || $tunneled || $unsure;
-            $this->framing = $f;
-            $this->answer = $a;
-            $this->stage = match ($f) {
-                Framing::none => Stage::done,
-                Framing::length($bytes) => Stage::length,
-                Framing::chunked => Stage::chunkSize,
-                Framing::close => Stage::toClose,
-            };
-            $this->left = match ($f) {
-                Framing::length($bytes) => $bytes,
-                else => 0,
-            };
-            if ($this->stage == Stage::toClose) {
-                $this->last = true;
-            } else if ($this->stage == Stage::length && $this->left == 0) {
-                $this->stage = Stage::done;
-            }
-            Answer? $found = $a;
-            return .ok($found);
+            try $this->begin($a, $raw->starts('HTTP/1.0 '));
+            return .ok(mv $a);
         }
+    }
+
+    /**
+     * Sets the decoder up for the body after `$a`'s head; `$old` when it came from HTTP/1.0.
+     */
+    private function begin(const Answer& $a, bool $old) : status<Error>
+    {
+        // a 101 has none already, like every 1xx
+        Framing $f = try $a->framing();
+        // a 2xx to a CONNECT has no body: the tunnel starts right after its head (RFC 9112 6.3)
+        bool $tunneled = $this->tunnel && $a->status >= 200 && $a->status < 300;
+        if ($this->bodiless || $tunneled) {
+            $f = .none;
+        }
+
+        $this->last = $tunneled || closes($a, $old);
+        $this->framing = $f;
+        $this->answer = $a;
+        match ($f) {
+            Framing::none => {
+                $this->stage = Stage::done;
+            },
+            Framing::length($bytes) => {
+                $this->stage = Stage::length;
+                $this->left = $bytes;
+            },
+            Framing::chunked => {
+                $this->stage = Stage::chunkSize;
+            },
+            Framing::close => {
+                $this->stage = Stage::toClose;
+                $this->last = true;
+            },
+        };
+        if ($this->stage == Stage::length && $this->left == 0) {
+            $this->stage = Stage::done;
+        }
+        return .ok;
     }
 
     /**
@@ -155,12 +160,11 @@ public struct Decoder
             }
 
             if ($at == Stage::length || $at == Stage::toClose || $at == Stage::chunkData) {
-                bool $counted = $at != Stage::toClose;
                 usize $n = $in->buffered();
                 if ($n > $most - $put) {
                     $n = $most - $put;
                 }
-                if ($counted && ($n as uint64) > $this->left) {
+                if ($at != Stage::toClose && ($n as uint64) > $this->left) {
                     $n = $this->left as usize;
                 }
                 if ($n == 0) {
@@ -170,16 +174,7 @@ public struct Decoder
                 $out->append($in->window($n)->data(), $n);
                 $in->skip($n);
                 $put = $put + $n;
-                if ($counted) {
-                    $this->left = $this->left - ($n as uint64);
-                    if ($this->left == 0) {
-                        if ($at == Stage::length) {
-                            $this->stage = Stage::done;
-                        } else {
-                            $this->stage = Stage::chunkEnd;
-                        }
-                    }
-                }
+                $this->took($n);
                 continue;
             }
 
@@ -195,9 +190,7 @@ public struct Decoder
                 continue;
             }
 
-            usize? $end = guard lineEnd($in) else ($e) {
-                return .error($e);
-            }
+            usize? $end = try lineEnd($in);
             usize $len = guard $end else {
                 break;
             }
@@ -218,9 +211,7 @@ public struct Decoder
 
             string $line = guard $in->take($len);
             $in->skip(2);
-            uint64 $size = guard chunkSize($line) else ($e) {
-                return .error($e);
-            }
+            uint64 $size = try chunkSize($line);
             if ($size == 0) {
                 $this->stage = Stage::trailers;
             } else {
@@ -246,6 +237,41 @@ public struct Decoder
             return .ok;
         }
         return .error(.truncated);
+    }
+
+    /**
+     * Counts `$n` body bytes off what is still to come: no more than `announced`, when that is known.
+     */
+    internal function took(usize $n) : void
+    {
+        if ($this->stage == Stage::toClose) {
+            return;
+        }
+        $this->left = $this->left - ($n as uint64);
+        if ($this->left > 0) {
+            return;
+        }
+        if ($this->stage == Stage::length) {
+            $this->stage = Stage::done;
+        } else {
+            $this->stage = Stage::chunkEnd;
+        }
+    }
+
+    /**
+     * Bytes of the body, or of its current chunk, known to be still to come.
+     */
+    internal const function announced() : uint64
+    {
+        return $this->left;
+    }
+
+    /**
+     * True inside a body that only the peer's close ends.
+     */
+    internal const function toClose() : bool
+    {
+        return $this->stage == Stage::toClose;
     }
 
     /**
@@ -280,4 +306,58 @@ public struct Decoder
     {
         return $this->stage == Stage::done && !$this->last;
     }
+}
+
+/**
+ * True when nothing may follow `$a` on its connection, going by its head alone; `$old` when it came
+ * from HTTP/1.0, whose peers have to ask for the connection to stay.
+ */
+internal function closes(const Answer& $a, bool $old) : bool
+{
+    if ($a->status == 101 || $a->has('Connection', 'close')) {
+        return true;
+    }
+    if ($old && !$a->has('Connection', 'keep-alive')) {
+        return true;
+    }
+    // a Transfer-Encoding beside a Content-Length, or from HTTP/1.0, which has none: a proxy in
+    // between may see this answer end elsewhere (RFC 9112 6.1, 6.3)
+    return $a->field('Transfer-Encoding') != null && ($old || $a->field('Content-Length') != null);
+}
+
+// the longest chunk size or trailer line, extensions included
+internal const usize CHUNK_LINE = 1024;
+
+/**
+ * The size a chunk-size line gives, its extensions ignored. `.malformed` for one that is not hex.
+ */
+internal function chunkSize(const string& $line) : result<uint64, Error>
+{
+    usize $semi = $line->find(';');
+    string $digits = str::trim($line->sub(0, $semi)->clone());
+    uint64 $size = guard hex($digits) else {
+        return .error(.malformed("'{$digits}' is not a chunk size"));
+    }
+    return .ok($size);
+}
+
+/**
+ * Where the CRLF ending the next chunk size or trailer line in `$in` starts, or null while it is
+ * not all there; nothing is consumed. `.malformed` for a line over `CHUNK_LINE`, a cap the
+ * reader's `max` (the head's) cannot give.
+ */
+internal function lineEnd(tcp::Reader $in) : result<usize?, Error>
+{
+    usize? $found = $in->find("\r\n");
+    usize $at = guard $found else {
+        // a CR as the last byte may still be the start of the CRLF
+        if ($in->buffered() > CHUNK_LINE + 1) {
+            return .error(.malformed('a chunk line is too long'));
+        }
+        return .ok(null);
+    }
+    if ($at > CHUNK_LINE) {
+        return .error(.malformed('a chunk line is too long'));
+    }
+    return .ok($found);
 }

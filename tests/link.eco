@@ -263,6 +263,16 @@ test a_file_goes_out_whole_from_any_offset
     expect($at == -1, "differs at {$at}");
 }
 
+test the_rest_of_a_file_is_any_count_past_its_end
+{
+    Scratch $f = Scratch('rest', 'head and tail');
+    LinkPair $p = linkedPair();
+    usize? $put = guard $p->a->trySendFile($f->fd(), 9, uint64::max());
+    assert(($put ?? 0) == 4, 'what the file has, not a refused count');
+    $p->a->close();
+    assert(drainLink($p->b) == 'tail');
+}
+
 test a_full_socket_takes_no_more_of_a_file
 {
     Scratch $f = Scratch('full', pattern(1 << 20));

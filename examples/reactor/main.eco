@@ -1,7 +1,7 @@
 /**
  * A frame echo server that serves every connection from one thread. The listener and each stream
  * sit in one `Poller`; when it reports something ready, the loop pulls whole frames with
- * `frame::Reader::pull` (never waits), queues each echo on the connection's `Outbox`, and
+ * `frame::Reader::tryRead` (never waits), queues each echo on the connection's `Outbox`, and
  * flushes what the socket takes. Whatever does not fit waits for writable.
  *
  * It runs for `SECONDS`, then the main thread stops it with `Poller::wake`, which is how any
@@ -44,7 +44,7 @@ internal class Conn
 internal function pump(tcp::Poller $poller, Conn $c, uint64 $token, int64& $echoed) : bool
 {
     while ($c->reading && !$c->out->full()) {
-        result<string?, tcp::frame::Error> $frame = $c->reader->pull($c->stream);
+        result<string?, tcp::frame::Error> $frame = $c->reader->tryRead($c->stream);
         if (!$frame->has_value()) {
             // the peer finished sending: the echoes for what it sent still go out. Anything
             // else (a reset, not frames, idle) ends the connection here
@@ -102,7 +102,7 @@ internal function serve(tcp::Listener $listener, tcp::Poller $poller) : int64
     array<uint64> $over = array<uint64>();
     while (true) {
         // wait no later than the first idle. A connection that has gone idle gets one last
-        // pump; `pull` only gives up once the socket is empty, so a frame already there still
+        // pump; `tryRead` only gives up once the socket is empty, so a frame already there still
         // counts. A scan per wait is fine for an example; a real server keeps a timer wheel
         tcp::Deadline $until = tcp::Deadline::never();
         foreach ($conns as $token => $c) {

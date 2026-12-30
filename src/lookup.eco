@@ -9,18 +9,13 @@ namespace tcp;
 
 use std::thread;
 
-/**
- * What a lookup thread hands back: the addresses, or why there are none.
- */
-internal struct Answer
-{
-    public bool $ok;
-    public array<Address> $addrs;
-    public Error $error;
-}
-
+// the most lookups at once: each is a thread
 internal const int32 LOOKUP_THREADS = 64;
 
+/**
+ * One lookup under way. `#[atomic]` so its thread can outlive the handle: collect the answer from
+ * one thread, not several.
+ */
 #[atomic]
 public class Lookup
 {
@@ -29,18 +24,17 @@ public class Lookup
     public const uint16 $port;
     // signalled once the answer is in, so a wait can end on it before its deadline
     private Waker $done;
-    private thread::receiver<Answer> $answers;
-    private bool $have;
-    private Answer $answer;
+    private thread::receiver<result<array<Address>, Error>> $answers;
+    // the addresses, or why there are none, once it was collected
+    private result<array<Address>, Error>? $answer;
 
-    internal constructor(string $host, uint16 $port, Waker $done, thread::receiver<Answer> $answers)
+    internal constructor(string $host, uint16 $port, Waker $done, thread::receiver<result<array<Address>, Error>> $answers)
     {
         $this->host = $host;
         $this->port = $port;
         $this->done = $done;
         $this->answers = $answers;
-        $this->have = false;
-        $this->answer = Answer(false, array<Address>(), Error::closed);
+        $this->answer = null;
     }
 
     /**
@@ -48,8 +42,7 @@ public class Lookup
      */
     public static function start(const string& $host, uint16 $port) : result<Lookup, Error>
     {
-        Poller? $none = null;
-        return Lookup::begin($host, $port, $none);
+        return Lookup::begin($host, $port, null);
     }
 
     /**
@@ -58,8 +51,7 @@ public class Lookup
      */
     public static function start(const string& $host, uint16 $port, notify: Poller $poller) : result<Lookup, Error>
     {
-        Poller? $p = $poller;
-        return Lookup::begin($host, $port, $p);
+        return Lookup::begin($host, $port, $poller);
     }
 
     /**
@@ -68,34 +60,25 @@ public class Lookup
      */
     public function tryResult() : result<array<Address>?, Error>
     {
-        array<Address>? $none = null;
-        if (!$this->have) {
-            thread::poll<Answer> $next = $this->answers->try_recv();
-            bool $arrived = match ($next) {
-                thread::poll<Answer>::item($a) => true,
+        if ($this->answer == null) {
+            thread::poll<result<array<Address>, Error>> $next = $this->answers->try_recv();
+            bool $lost = match ($next) {
+                thread::poll<result<array<Address>, Error>>::closed => true,
                 else => false,
             };
-            if (!$arrived) {
-                bool $lost = match ($next) {
-                    thread::poll<Answer>::closed => true,
-                    else => false,
-                };
-                if ($lost) {
-                    return .error(.os(SysError(.resolve, 0, 'the lookup thread ended without an answer')));
-                }
-                return .ok($none);
+            if ($lost) {
+                return .error(.os(SysError(.resolve, 0, 'the lookup thread ended without an answer')));
             }
             $this->answer = match ($next) {
-                thread::poll<Answer>::item($a) => $a,
-                else => Answer(false, array<Address>(), Error::closed),
+                thread::poll<result<array<Address>, Error>>::item($a) => $a,
+                else => null,
             };
-            $this->have = true;
         }
 
-        if (!$this->answer->ok) {
-            return .error($this->answer->error);
+        result<array<Address>, Error> $answer = guard $this->answer else {
+            return .ok(null);
         }
-        array<Address>? $addrs = $this->answer->addrs;
+        array<Address> $addrs = try $answer;
         return .ok($addrs);
     }
 
@@ -106,9 +89,7 @@ public class Lookup
     public function result(Deadline $by) : result<array<Address>?, Error>
     {
         while (true) {
-            array<Address>? $got = guard $this->tryResult() else ($e) {
-                return .error($e);
-            }
+            array<Address>? $got = try $this->tryResult();
             if ($got != null || $by->passed()) {
                 return .ok($got);
             }
@@ -118,12 +99,10 @@ public class Lookup
 
     private static function begin(const string& $host, uint16 $port, Poller? $notify) : result<Lookup, Error>
     {
-        Waker $done = guard Waker::open() else ($e) {
-            return .error($e);
-        }
-        thread::channel<Answer> $ch = thread::channel<Answer>();
-        thread::sender<Answer> $tx = $ch->tx();
-        thread::receiver<Answer> $rx = $ch->rx();
+        Waker $done = try Waker::open();
+        thread::channel<result<array<Address>, Error>> $ch = thread::channel<result<array<Address>, Error>>();
+        thread::sender<result<array<Address>, Error>> $tx = $ch->tx();
+        thread::receiver<result<array<Address>, Error>> $rx = $ch->rx();
         Lookup $made = Lookup($host, $port, $done, $rx);
 
         // a numeric host is its own answer: no lookup, no thread
@@ -131,27 +110,24 @@ public class Lookup
         if ($numeric->has_value()) {
             array<Address> $one = array<Address>();
             $one[] = $numeric->unwrap();
-            $tx->send(Answer(true, $one, Error::closed));
+            $tx->send(.ok($one));
             answered($done, $notify);
             return .ok($made);
         }
 
         if (Lookup::$running->add(1) >= LOOKUP_THREADS) {
-            int32 $back = Lookup::$running->sub(1);
-            return .error(.os(SysError(.resolve, 0, "64 lookups are running already: the resolver is slow or stuck")));
+            Lookup::$running->sub(1);
+            int32 $most = LOOKUP_THREADS;
+            return .error(.os(SysError(.resolve, 0, "{$most} lookups are running already: the resolver is slow or stuck")));
         }
         string $name = $host;
         thread::handle $worker = guard thread::spawn(function[mv $tx, $name, $port, $done, $notify]() : void {
             result<array<Address>, Error> $got = lookup($name, $port, passive: false);
-            int32 $left = Lookup::$running->sub(1);
-            if ($got->has_value()) {
-                $tx->send(Answer(true, $got->unwrap(), Error::closed));
-            } else {
-                $tx->send(Answer(false, array<Address>(), $got->failure()));
-            }
+            Lookup::$running->sub(1);
+            $tx->send(mv $got);
             answered($done, $notify);
         }) else ($e) {
-            int32 $back = Lookup::$running->sub(1);
+            Lookup::$running->sub(1);
             return .error(.os(SysError(.resolve, 0, "no thread for the lookup: {$e->message()}")));
         }
         // the caller may stop waiting: the thread finishes on its own and nobody joins it
@@ -166,25 +142,24 @@ public class Lookup
 internal function answered(Waker $done, Poller? $notify) : void
 {
     $done->wake();
-    if ($notify != null) {
-        Poller $p = guard $notify;
-        $p->wake();
-    }
+    $notify?->wake();
 }
 
 /**
- * The addresses `$host` resolves to for `$port`, waiting for the lookup until the deadline:
- * `.timeout` when it passes first. The lookup itself runs on a thread of its own and finishes
- * there.
+ * The addresses `$host` resolves to for `$port`, in the order the system prefers them, waiting for
+ * the lookup until the deadline: `.timeout` when it passes first. The lookup itself runs on a
+ * thread of its own and finishes there. A numeric host resolves to itself without one.
  */
 public function resolve(const string& $host, uint16 $port, Deadline $by) : result<array<Address>, Error>
 {
-    Lookup $l = guard Lookup::start($host, $port) else ($e) {
-        return .error($e);
+    // a numeric host is its own answer: nothing to wait for, so no waker and no channel either
+    result<Address, Error> $numeric = Address::parse($host, $port);
+    if ($numeric->has_value()) {
+        return .ok([$numeric->unwrap()]);
     }
-    array<Address>? $got = guard $l->result($by) else ($e) {
-        return .error($e);
-    }
+
+    Lookup $l = try Lookup::start($host, $port);
+    array<Address>? $got = try $l->result($by);
     array<Address> $addrs = guard $got else {
         return .error(.timeout);
     }

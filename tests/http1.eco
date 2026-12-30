@@ -4,6 +4,8 @@
  * close.
  */
 
+use std::thread;
+
 /**
  * The answer `$wire` makes, sent in one write and then closed.
  */
@@ -12,7 +14,8 @@ internal function answered(const string& $wire, tcp::Reader $in) : result<tcp::h
     tcp::StreamPair $p = connectedPair();
     send($p->server, $wire);
     $p->server->close();
-    return tcp::http1::answer($p->client, $in, ms(2000));
+    tcp::http1::Decoder $dec = tcp::http1::Decoder();
+    return tcp::http1::answer($p->client, $in, $dec, ms(2000));
 }
 
 /**
@@ -24,7 +27,8 @@ internal function headKind(const string& $wire, usize $max = 65536) : string
 }
 
 /**
- * The body of the answer `$wire` makes, sent in one write and then closed.
+ * The body of the answer `$wire` makes, sent in one write and then closed, or what its head or
+ * body failed with.
  */
 internal function bodyOf(const string& $wire, usize $max) : result<string, tcp::http1::Error>
 {
@@ -32,10 +36,9 @@ internal function bodyOf(const string& $wire, usize $max) : result<string, tcp::
     send($p->server, $wire);
     $p->server->close();
     tcp::Reader $in = tcp::Reader(max: 65536);
-    tcp::http1::Answer $a = guard tcp::http1::answer($p->client, $in, ms(2000)) else ($e) {
-        die("head: {$e}");
-    }
-    return tcp::http1::body($p->client, $in, $a, $max, ms(2000));
+    tcp::http1::Decoder $dec = tcp::http1::Decoder();
+    try tcp::http1::answer($p->client, $in, $dec, ms(2000));
+    return tcp::http1::body($p->client, $in, $dec, $max, ms(2000));
 }
 
 internal function httpKind<T>(result<T, tcp::http1::Error> $r) : string
@@ -125,11 +128,12 @@ test http1_a_head_split_over_many_reads_comes_together
         send($p->server, $wire->sub($i, 1)->clone());
     }
     tcp::Reader $in = tcp::Reader(max: 65536);
-    tcp::http1::Answer $a = guard tcp::http1::answer($p->client, $in, ms(2000)) else ($e) {
+    tcp::http1::Decoder $dec = tcp::http1::Decoder();
+    tcp::http1::Answer $a = guard tcp::http1::answer($p->client, $in, $dec, ms(2000)) else ($e) {
         die("answer: {$e}");
     }
     assert($a->status == 200);
-    string $body = guard tcp::http1::body($p->client, $in, $a, 1024, ms(2000)) else ($e) {
+    string $body = guard tcp::http1::body($p->client, $in, $dec, 1024, ms(2000)) else ($e) {
         die("body: {$e}");
     }
     assert($body == 'ok');
@@ -156,7 +160,8 @@ test http1_a_head_that_does_not_come_is_a_timeout
     tcp::StreamPair $p = connectedPair();
     send($p->server, "HTTP/1.1 200 OK\r\n");
     tcp::Reader $in = tcp::Reader(max: 65536);
-    assert(httpKind(tcp::http1::answer($p->client, $in, ms(100))) == 'timeout');
+    tcp::http1::Decoder $dec = tcp::http1::Decoder();
+    assert(httpKind(tcp::http1::answer($p->client, $in, $dec, ms(100))) == 'timeout');
 }
 
 test http1_a_body_by_length_stops_at_its_length
@@ -189,10 +194,11 @@ test http1_trailers_past_the_readers_max_are_too_large
     send($p->server, $wire);
     $p->server->close();
     tcp::Reader $in = tcp::Reader(max: 256);
-    tcp::http1::Answer $a = guard tcp::http1::answer($p->client, $in, ms(2000)) else ($e) {
+    tcp::http1::Decoder $dec = tcp::http1::Decoder();
+    tcp::http1::Answer $a = guard tcp::http1::answer($p->client, $in, $dec, ms(2000)) else ($e) {
         die("answer: {$e}");
     }
-    assert(httpKind(tcp::http1::body($p->client, $in, $a, 1024, ms(2000))) == 'tooLarge');
+    assert(httpKind(tcp::http1::body($p->client, $in, $dec, 1024, ms(2000))) == 'tooLarge');
 }
 
 test http1_a_chunk_line_of_the_longest_size_is_read
@@ -227,10 +233,11 @@ test http1_a_large_chunked_body_comes_through_whole
     }
     send($p->server, "0\r\n\r\n");
     tcp::Reader $in = tcp::Reader(max: 65536);
-    tcp::http1::Answer $a = guard tcp::http1::answer($p->client, $in, ms(2000)) else ($e) {
+    tcp::http1::Decoder $dec = tcp::http1::Decoder();
+    tcp::http1::Answer $a = guard tcp::http1::answer($p->client, $in, $dec, ms(2000)) else ($e) {
         die("answer: {$e}");
     }
-    string $body = guard tcp::http1::body($p->client, $in, $a, 1 << 20, ms(5000)) else ($e) {
+    string $body = guard tcp::http1::body($p->client, $in, $dec, 1 << 20, ms(5000)) else ($e) {
         die("body: {$e}");
     }
     expect(firstDiff($body, $data) == -1, "{$body->size()} bytes, byte for byte");
@@ -247,6 +254,143 @@ test http1_some_answers_have_no_body
 {
     assert(bodyOf("HTTP/1.1 204 No Content\r\nContent-Length: 4\r\n\r\nnope", 1024)->or('x') == '');
     assert(bodyOf("HTTP/1.1 304 Not Modified\r\n\r\nnope", 1024)->or('x') == '');
+}
+
+/**
+ * What the next answer off `$s` to a request with `$method` is, as its status and body, and what
+ * `$dec` says about the connection after it.
+ */
+internal function exchange(tcp::Stream $s, tcp::Reader $in, const string& $method) : string
+{
+    tcp::http1::Decoder $dec = tcp::http1::Decoder(method: $method);
+    tcp::http1::Answer $a = guard tcp::http1::answer($s, $in, $dec, ms(2000)) else ($e) {
+        die("answer: {$e}");
+    }
+    string $body = guard tcp::http1::body($s, $in, $dec, 1024, ms(2000)) else ($e) {
+        die("body: {$e}");
+    }
+    string $after = 'close';
+    if ($dec->reusable()) {
+        $after = 'keep';
+    }
+    return "{$a->status} '{$body}' {$after}";
+}
+
+test http1_the_answer_to_a_head_has_no_body_to_wait_for
+{
+    // the connection stays open: waiting for the five bytes announced would be a timeout
+    tcp::StreamPair $p = connectedPair();
+    send($p->server, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
+    string $got = exchange($p->client, tcp::Reader(max: 65536), 'HEAD');
+    expect($got == "200 '' keep", $got);
+}
+
+test http1_what_follows_a_connect_is_the_tunnels
+{
+    tcp::StreamPair $p = connectedPair();
+    send($p->server, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+    tcp::Reader $in = tcp::Reader(max: 65536);
+    string $got = exchange($p->client, $in, 'CONNECT');
+    expect($got == "200 '' close", $got);
+    assert($in->rest() == 'hello');
+}
+
+test http1_answers_follow_each_other_on_one_connection
+{
+    tcp::StreamPair $p = connectedPair();
+    string $wire = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst";
+    $wire->append("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nsecond\r\n0\r\n\r\n");
+    $wire->append("HTTP/1.1 404 Not Found\r\nContent-Length: 5\r\nConnection: close\r\n\r\nthird");
+    send($p->server, $wire);
+    tcp::Reader $in = tcp::Reader(max: 65536);
+    foreach (["200 'first' keep", "200 'second' keep", "404 'third' close"] as const &$want) {
+        string $got = exchange($p->client, $in, 'GET');
+        expect($got == $want, "{$got}, not {$want}");
+    }
+    assert($in->buffered() == 0, 'every answer took its own bytes');
+}
+
+test http1_a_body_of_exactly_the_cap_is_fine
+{
+    assert(bodyOf("HTTP/1.1 200 OK\r\n\r\nabcd", 4)->or('') == 'abcd', 'to the close');
+    assert(bodyOf("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd", 4)->or('') == 'abcd', 'by length');
+    string $chunks = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n";
+    assert(bodyOf("{$chunks}0\r\n\r\n", 4)->or('') == 'abcd', 'by chunks');
+    assert(httpKind(bodyOf("{$chunks}1\r\ne\r\n0\r\n\r\n", 4)) == 'tooLarge', 'one chunk more');
+}
+
+/**
+ * Sends `$wire` from a thread of its own and closes, so a wire larger than the socket's buffers
+ * goes out while the test reads.
+ */
+internal function sendAside(tcp::Stream $to, string $wire) : void
+{
+    thread::handle $sending = guard thread::spawn(function() : void {
+        // a reader that gave up is fine: the test checks what it made of the bytes
+        $to->write($wire, ms(5000));
+        $to->close();
+    }) else ($e) {
+        die('spawn failed');
+    }
+    $sending->detach();
+}
+
+test http1_a_large_body_by_length_leaves_the_next_answer_alone
+{
+    // larger than a reader's chunk, so most of it is read past the reader
+    string $data = pattern(700000);
+    string $wire = "HTTP/1.1 200 OK\r\nContent-Length: 700000\r\n\r\n{$data}";
+    $wire->append("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext");
+    tcp::StreamPair $p = connectedPair();
+    sendAside($p->server, $wire);
+
+    tcp::Reader $in = tcp::Reader(max: 65536);
+    tcp::http1::Decoder $dec = tcp::http1::Decoder();
+    guard tcp::http1::answer($p->client, $in, $dec, ms(5000));
+    string $body = guard tcp::http1::body($p->client, $in, $dec, 700000, ms(5000));
+    expect(firstDiff($body, $data) == -1, "{$body->size()} bytes, byte for byte");
+    assert($dec->reusable());
+    string $next = exchange($p->client, $in, 'GET');
+    expect($next == "200 'next' keep", $next);
+}
+
+/**
+ * How a body of 300000 bytes behind `$fields` ends when `$sent` of them come and `$max` may.
+ */
+internal function largeBody(const string& $fields, usize $sent, usize $max) : string
+{
+    string $wire = "HTTP/1.1 200 OK\r\n{$fields}\r\n";
+    $wire->append(pattern($sent));
+    tcp::StreamPair $p = connectedPair();
+    sendAside($p->server, $wire);
+    tcp::Reader $in = tcp::Reader(max: 65536);
+    tcp::http1::Decoder $dec = tcp::http1::Decoder();
+    guard tcp::http1::answer($p->client, $in, $dec, ms(5000));
+    result<string, tcp::http1::Error> $body = tcp::http1::body($p->client, $in, $dec, $max, ms(5000));
+    if ($body->has_value()) {
+        return "{$body->unwrap()->size()}";
+    }
+    return $body->failure()->name();
+}
+
+test http1_a_large_body_keeps_its_cap_and_its_end
+{
+    string $length = "Content-Length: 300000\r\n";
+    expect(largeBody('', 300000, 300000) == '300000', 'to the close, exactly the cap');
+    expect(largeBody('', 300001, 300000) == 'tooLarge', 'to the close, one byte over');
+    expect(largeBody('', 300000, usize::max()) == '300000', 'to the close, without a cap');
+    expect(largeBody($length, 300000, 300000) == '300000', 'by length, exactly the cap');
+    expect(largeBody($length, 299999, 300000) == 'truncated', 'by length, one byte short');
+}
+
+test http1_a_body_that_stalls_is_a_timeout
+{
+    tcp::StreamPair $p = connectedPair();
+    send($p->server, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel");
+    tcp::Reader $in = tcp::Reader(max: 65536);
+    tcp::http1::Decoder $dec = tcp::http1::Decoder();
+    guard tcp::http1::answer($p->client, $in, $dec, ms(2000));
+    assert(httpKind(tcp::http1::body($p->client, $in, $dec, 1024, ms(100))) == 'timeout');
 }
 
 test http1_every_error_case_has_its_name_and_sentence

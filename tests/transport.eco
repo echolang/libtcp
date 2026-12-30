@@ -390,7 +390,7 @@ test tcp_a_reactor_serves_through_a_layer
             continue;
         }
         while ($reading) {
-            result<string?, tcp::frame::Error> $frame = $reader->pull($conn);
+            result<string?, tcp::frame::Error> $frame = $reader->tryRead($conn);
             if (!$frame->has_value()) {
                 tcp::frame::Error $e = $frame->failure();
                 expect($e->name() == 'end', "pull: {$e}");

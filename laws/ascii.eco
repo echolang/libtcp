@@ -1,0 +1,8 @@
+/**
+ * Laws for the ASCII classes the parsers share.
+ */
+
+namespace tcp;
+
+// spelled out here again so that a change to it is noticed
+law digitByte::exactly(uint8 $c) => digitByte($c) <==> !($c < 48 || $c > 57);

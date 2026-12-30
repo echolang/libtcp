@@ -1,7 +1,8 @@
 /**
- * The answer to a request: its head read off a stream with a `tcp::Reader`, then its body by
- * the framing the head says. Bytes past the head stay in the reader, so after a `101` its
- * `rest()` is the start of the protocol switched to.
+ * The answer to a request: what a head says, and the calls that wait for a whole head and a whole
+ * body off a stream. Both drive a `Decoder`, the same one a reactor feeds by hand. Bytes past the
+ * answer stay in the reader, so after a `101` its `rest()` is the start of the protocol switched
+ * to.
  */
 
 namespace tcp::http1;
@@ -34,23 +35,21 @@ public enum Framing
 
 public struct Answer
 {
-    public int32 $status;
-    public string $reason;
-    public array<Field> $fields;
+    public const int32 $status;
+    public const string $reason;
+    public const array<Field> $fields;
 
     /**
      * The value of the first field called `$name`, any case, or null when there is none.
      */
     public const function field(const string& $name) : string?
     {
-        string? $none = null;
         foreach ($this->fields as const &$f) {
             if ($f->name->size() == $name->size() && str::iequals($f->name, $name)) {
-                string? $found = $f->value;
-                return $found;
+                return $f->value;
             }
         }
-        return $none;
+        return null;
     }
 
     /**
@@ -59,10 +58,21 @@ public struct Answer
      */
     public const function has(const string& $name, const string& $token) : bool
     {
-        string $want = str::lower($token);
-        foreach ($this->items($name) as const &$item) {
-            if (str::lower($item) == $want) {
-                return true;
+        foreach ($this->fields as const &$f) {
+            if (!str::iequals($f->name, $name)) {
+                continue;
+            }
+            // most fields hold one value: nothing to split
+            if ($f->value->find(',') == $f->value->size()) {
+                if (str::iequals(str::trim($f->value), $token)) {
+                    return true;
+                }
+                continue;
+            }
+            foreach (str::split($f->value, ',')->owned() as const &$piece) {
+                if (str::iequals(str::trim($piece), $token)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -134,7 +144,11 @@ public struct Answer
             if (!str::iequals($f->name, $name)) {
                 continue;
             }
-            foreach (str::split($f->value, ',')->owned() as $piece) {
+            if ($f->value->find(',') == $f->value->size()) {
+                $out[] = str::trim($f->value);
+                continue;
+            }
+            foreach (str::split($f->value, ',')->owned() as const &$piece) {
                 $out[] = str::trim($piece);
             }
         }
@@ -210,26 +224,114 @@ public function parse(const string& $head) : result<Answer, Error>
 }
 
 /**
- * The next answer's head off `$src`, before the deadline. An interim 1xx answer other than a
- * `101` is read past, so this is the final answer or the switch. The reader's `max` caps the
- * head; what came after the head stays in it.
+ * The answer's head off `$src`, before the deadline, decoded by `$dec`: a new decoder per request,
+ * made with the request's method. An interim 1xx answer other than a `101` is read past, so this
+ * is the final answer or the switch. `.malformed` for one that does not parse or whose lengths
+ * disagree. The reader's `max` caps the head; what came after the head
+ * stays in it.
  */
-public function answer<S : tcp::Source>(S $src, tcp::Reader $in, tcp::Deadline $by) : result<Answer, Error>
+public function answer<S : tcp::Source>(S $src, tcp::Reader $in, Decoder& $dec, tcp::Deadline $by) : result<Answer, Error>
 {
+    bool $first = true;
     while (true) {
-        string? $got = guard $in->until($src, "\r\n\r\n", $by) else ($e) {
-            return .error(wrap($e));
+        Answer? $got = try $dec->head($in);
+        if ($got != null) {
+            Answer $a = guard $got;
+            return .ok(mv $a);
         }
-        string $head = guard $got else {
+        // the first pass always reads once, so a head already in the socket beats a passed deadline
+        if (!$first && $by->passed()) {
             return .error(.timeout);
         }
-        Answer $a = guard parse($head) else ($e) {
-            return .error($e);
-        }
-        if (!interim($a)) {
-            return .ok($a);
-        }
+        $first = false;
+        try more($src, $in, $dec, 0, $by);
     }
+}
+
+/**
+ * The body after the head `answer` read with the same `$dec`, whole, before the deadline and at
+ * most `$max` bytes: `.tooLarge` past it, `.truncated` when the peer closes short. Empty for an
+ * answer without one, the one to a HEAD included. A chunked body comes out decoded, its trailers
+ * dropped; trailers over the reader's `max` are `.tooLarge` too. Bytes past the body stay in
+ * `$in`, and `$dec->reusable()` says whether the connection can carry the next request.
+ */
+public function body<S : tcp::Source>(S $src, tcp::Reader $in, Decoder& $dec, usize $max, tcp::Deadline $by) : result<string, Error>
+{
+    string $out = '';
+    bool $first = true;
+    while (true) {
+        try $dec->body($in, $out, $max - $out->size());
+        if ($dec->done()) {
+            return .ok($out);
+        }
+
+        // over the cap by what is announced, or by a byte of a body that runs to the close
+        uint64 $size = ($out->size() as uint64) + $dec->announced();
+        if ($size == ($max as uint64) && $dec->toClose() && $in->buffered() > 0) {
+            $size = $size + 1;
+        }
+        if ($size > ($max as uint64)) {
+            return .error(.tooLarge($size));
+        }
+        if (!$first && $by->passed()) {
+            return .error(.timeout);
+        }
+        $first = false;
+
+        // the reader is empty, and what comes next is body, a lot of it: read it where it goes
+        if ($in->buffered() == 0 && ($dec->toClose() || $dec->announced() > (READ_CHUNK as uint64))) {
+            // one byte past the cap of a body that runs to the close, to see that it is over
+            usize $ask = $max - $out->size();
+            if ($dec->toClose() && $ask < READ_BIG) {
+                $ask = $ask + 1;
+            } else if ($dec->announced() > 0) {
+                $ask = $dec->announced() as usize;
+            }
+            try direct($src, $dec, $out, $ask, $by);
+            if ($out->size() > $max) {
+                return .error(.tooLarge($out->size() as uint64));
+            }
+            continue;
+        }
+        try more($src, $in, $dec, $dec->announced() as usize, $by);
+    }
+}
+
+/**
+ * One read off `$src` for `$dec`, sized for `$need` more bytes (0 when unknown). The peer's close
+ * is the decoder's to judge: the end of a body that runs to it, `.truncated` for any other.
+ */
+internal function more<S : tcp::Source>(S $src, tcp::Reader $in, Decoder& $dec, usize $need, tcp::Deadline $by) : status<Error>
+{
+    usize? $got = guard $in->fillFor($src, $need, $by) else ($e) {
+        if ($e->ended()) {
+            return $dec->eof();
+        }
+        return .error(wrap($e));
+    }
+    if ($got == null) {
+        return .error(.timeout);
+    }
+    return .ok;
+}
+
+/**
+ * One read off `$src` of at most `$ask` body bytes straight onto `$out`, past the reader, which has
+ * to be empty.
+ */
+internal function direct<S : tcp::Source>(S $src, Decoder& $dec, string& $out, usize $ask, tcp::Deadline $by) : status<Error>
+{
+    usize? $got = guard $src->read($out, $ask, $by) else ($e) {
+        if ($e->ended()) {
+            return $dec->eof();
+        }
+        return .error(wrap($e));
+    }
+    usize $n = guard $got else {
+        return .error(.timeout);
+    }
+    $dec->took($n);
+    return .ok;
 }
 
 /**
@@ -239,192 +341,6 @@ public function answer<S : tcp::Source>(S $src, tcp::Reader $in, tcp::Deadline $
 internal function interim(const Answer& $a) : bool
 {
     return $a->status < 200 && $a->status != 101;
-}
-
-/**
- * The body after `$a`'s head, whole, read off `$src` past what `$in` holds already, before the
- * deadline and at most `$max` bytes: `.tooLarge` past it, `.truncated` when the peer closes
- * short. A chunked body comes out decoded, its trailers dropped; trailers over the reader's
- * `max` are `.tooLarge` too. For the answer to a HEAD, and a 2xx to a CONNECT, do not call
- * this: they have no body.
- */
-public function body<S : tcp::Source>(S $src, tcp::Reader $in, const Answer& $a, usize $max, tcp::Deadline $by) : result<string, Error>
-{
-    Framing $framing = guard $a->framing() else ($e) {
-        return .error($e);
-    }
-    string $wire = $in->rest();
-
-    return match ($framing) {
-        Framing::none => .ok(''),
-        Framing::length($bytes) => sized($src, $wire, $bytes, $max, $by),
-        Framing::chunked => chunks($src, $wire, $max, $in->max, $by),
-        Framing::close => closing($src, $wire, $max, $by),
-    };
-}
-
-/**
- * A body of exactly `$bytes`, starting with what was read already.
- */
-internal function sized<S : tcp::Source>(S $src, string $wire, uint64 $bytes, usize $max, tcp::Deadline $by) : result<string, Error>
-{
-    if ($bytes > ($max as uint64)) {
-        return .error(.tooLarge($bytes));
-    }
-    usize $n = $bytes as usize;
-    if ($wire->size() < $n) {
-        guard tcp::readExactly($src, $wire, $n - $wire->size(), $by) else ($e) {
-            return .error(wrap($e));
-        }
-    }
-    // bytes past the body belong to nobody: the connection is not reused
-    if ($wire->size() > $n) {
-        return .ok($wire->sub(0, $n)->clone());
-    }
-    return .ok($wire);
-}
-
-/**
- * A body that ends with the peer's close.
- */
-internal function closing<S : tcp::Source>(S $src, string $wire, usize $max, tcp::Deadline $by) : result<string, Error>
-{
-    if ($wire->size() > $max) {
-        return .error(.tooLarge($wire->size() as uint64));
-    }
-    guard tcp::readAll($src, $wire, max: $max - $wire->size(), $by) else ($e) {
-        return .error(wrap($e));
-    }
-    return .ok($wire);
-}
-
-// the longest chunk size or trailer line, extensions included
-internal const usize CHUNK_LINE = 1024;
-
-/**
- * A chunked body, decoded: each chunk's size in hex (extensions ignored), its bytes and a CRLF,
- * up to the zero chunk, then trailer lines up to a blank one, at most `$trailers` bytes of them.
- * Lines are buffered in a reader; a chunk's bytes past what it holds are read straight onto the
- * body.
- */
-internal function chunks<S : tcp::Source>(S $src, string $wire, usize $max, usize $trailers, tcp::Deadline $by) : result<string, Error>
-{
-    string $out = '';
-    tcp::Reader $in = tcp::Reader(max: CHUNK_LINE);
-    $in->feed($wire);
-
-    while (true) {
-        string $line = guard chunkLine($src, $in, $by) else ($e) {
-            return .error($e);
-        }
-        uint64 $size = guard chunkSize($line) else ($e) {
-            return .error($e);
-        }
-
-        if ($size == 0) {
-            // trailers, each a line, up to the blank one: dropped unread, only their size counts
-            usize $seen = 0;
-            while (true) {
-                string $trailer = guard chunkLine($src, $in, $by) else ($e) {
-                    return .error($e);
-                }
-                if ($trailer->empty()) {
-                    return .ok($out);
-                }
-                $seen = $seen + $trailer->size() + 2;
-                if ($seen > $trailers) {
-                    return .error(.tooLarge($seen as uint64));
-                }
-            }
-        }
-
-        if ($size > ($max - $out->size()) as uint64) {
-            return .error(.tooLarge(($out->size() as uint64) + $size));
-        }
-        usize $n = $size as usize;
-        usize $have = $in->buffered();
-        if ($have > $n) {
-            $have = $n;
-        }
-        string $part = guard $in->take($have);
-        $out->append($part);
-        if ($have < $n) {
-            guard tcp::readExactly($src, $out, $n - $have, $by) else ($e) {
-                return .error(wrap($e));
-            }
-        }
-
-        string? $got = guard $in->exactly($src, 2, $by) else ($e) {
-            return .error(wrap($e));
-        }
-        string $end = guard $got else {
-            return .error(.timeout);
-        }
-        if ($end != "\r\n") {
-            return .error(.malformed('a chunk does not end in CRLF'));
-        }
-    }
-}
-
-/**
- * The size a chunk-size line gives, its extensions ignored. `.malformed` for one that is not hex.
- */
-internal function chunkSize(const string& $line) : result<uint64, Error>
-{
-    usize $semi = $line->find(';');
-    string $digits = str::trim($line->sub(0, $semi)->clone());
-    uint64 $size = guard hex($digits) else {
-        return .error(.malformed("'{$digits}' is not a chunk size"));
-    }
-    return .ok($size);
-}
-
-/**
- * The next chunk size or trailer line off `$in`, consumed with its CRLF, reading more off `$src`
- * until it is there. `.malformed` for a line over `CHUNK_LINE`.
- */
-internal function chunkLine<S : tcp::Source>(S $src, tcp::Reader $in, tcp::Deadline $by) : result<string, Error>
-{
-    while (true) {
-        usize? $end = guard lineEnd($in) else ($e) {
-            return .error($e);
-        }
-        if ($end != null) {
-            usize $len = guard $end;
-            string $line = guard $in->take($len);
-            $in->skip(2);
-            return .ok($line);
-        }
-        usize? $got = guard $in->fill($src, $by) else ($e) {
-            return .error(wrap($e));
-        }
-        if ($got == null) {
-            return .error(.timeout);
-        }
-    }
-}
-
-/**
- * Where the CRLF ending the next chunk size or trailer line in `$in` starts, or null while it is
- * not all there; nothing is consumed. `.malformed` for a line over `CHUNK_LINE`, a cap the
- * reader's `max` (the head's) cannot give. The one rule for both the blocking `body` and the
- * `Decoder`.
- */
-internal function lineEnd(tcp::Reader $in) : result<usize?, Error>
-{
-    usize? $none = null;
-    usize? $found = $in->find("\r\n");
-    usize $at = guard $found else {
-        // a CR as the last byte may still be the start of the CRLF
-        if ($in->buffered() > CHUNK_LINE + 1) {
-            return .error(.malformed('a chunk line is too long'));
-        }
-        return .ok($none);
-    }
-    if ($at > CHUNK_LINE) {
-        return .error(.malformed('a chunk line is too long'));
-    }
-    return .ok($found);
 }
 
 /**
@@ -451,22 +367,12 @@ internal function decimalEnd(const string& $s) : usize
 }
 
 /**
- * An ASCII digit.
- */
-#[inline]
-internal function digitByte(uint8 $c) : bool
-{
-    return $c >= DIGIT_0 && $c <= DIGIT_9;
-}
-
-/**
  * A chunk size: one to fifteen hex digits, any case, or null.
  */
 internal function hex(const string& $s) : uint64?
 {
-    uint64? $none = null;
     if ($s->empty() || $s->size() > 15) {
-        return $none;
+        return null;
     }
     // str::uint reads hex behind a 0x and refuses a sign, a space or a second prefix
     string $text = '0x';

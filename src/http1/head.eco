@@ -13,8 +13,8 @@ namespace tcp::http1;
  */
 public struct Field
 {
-    public string $name;
-    public string $value;
+    public const string $name;
+    public const string $value;
 }
 
 public struct Head
@@ -78,9 +78,7 @@ public struct Head
  */
 public function send<W : tcp::Sink>(W $to, const Head& $head, const string& $body, tcp::Deadline $by) : status<Error>
 {
-    string $wire = guard $head->render() else ($e) {
-        return .error($e);
-    }
+    string $wire = try $head->render();
     guard $to->write($wire, $body, $by) else ($e) {
         return .error(wrap($e));
     }
