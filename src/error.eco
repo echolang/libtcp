@@ -64,7 +64,7 @@ public enum Error
     case eof;
 
     /**
-     * A connect or a write ran out of time. A write that times out leaves an unknown part sent,
+     * A call that has to finish ran out of time: a connect, a write, a lookup, `readExactly`. A write that times out leaves an unknown part sent,
      * so the stream's write side is broken after it.
      */
     case timeout;
@@ -98,6 +98,17 @@ public enum Error
      * The address is already taken, by another listener or by connections a closed one left.
      */
     case addressInUse(SysError $sys);
+
+    /**
+     * The address is not one of this machine's, so nothing can bind it.
+     */
+    case addressNotAvailable(SysError $sys);
+
+    /**
+     * The system does not allow it: a port below 1024 without the privilege, a unix socket path
+     * this user may not use, a firewall rule.
+     */
+    case denied(SysError $sys);
 
     /**
      * The process or the system is out of descriptors. An accept loop backs off and retries.
@@ -139,27 +150,6 @@ public enum Error
      */
     case layer(string $why);
 
-    public const function message() : string
-    {
-        return match ($this) {
-            Error::eof => 'the peer closed the connection',
-            Error::timeout => 'timed out',
-            Error::closed => 'closed',
-            Error::broken => 'an earlier write failed partway, so the stream cannot be written',
-            Error::refused($s) => sysText($s),
-            Error::reset($s) => sysText($s),
-            Error::unreachable($s) => sysText($s),
-            Error::addressInUse($s) => sysText($s),
-            Error::tooManyFiles($s) => sysText($s),
-            Error::resolve($host, $m) => "resolve {$host}: {$m}",
-            Error::invalid($why) => $why,
-            Error::os($s) => sysText($s),
-            Error::tooLarge($size) => "a message of {$size} bytes is over the limit",
-            Error::unsupported => 'this file cannot be sent from the disk',
-            Error::layer($why) => $why,
-        };
-    }
-
     /**
      * The case's name (`eof`, `reset`, ...): what a log line or a test compares, without a match.
      */
@@ -174,6 +164,8 @@ public enum Error
             Error::reset($s) => 'reset',
             Error::unreachable($s) => 'unreachable',
             Error::addressInUse($s) => 'addressInUse',
+            Error::addressNotAvailable($s) => 'addressNotAvailable',
+            Error::denied($s) => 'denied',
             Error::tooManyFiles($s) => 'tooManyFiles',
             Error::resolve($host, $m) => 'resolve',
             Error::invalid($why) => 'invalid',
@@ -219,6 +211,8 @@ public enum Error
             Error::reset($s) => $s,
             Error::unreachable($s) => $s,
             Error::addressInUse($s) => $s,
+            Error::addressNotAvailable($s) => $s,
+            Error::denied($s) => $s,
             Error::tooManyFiles($s) => $s,
             Error::os($s) => $s,
             else => null,
@@ -301,6 +295,8 @@ internal function failure(Op $op, const tcp_err& $err) : Error
         Kind::reset => .reset($sys),
         Kind::unreachable => .unreachable($sys),
         Kind::addrInUse => .addressInUse($sys),
+        Kind::addrNotAvailable => .addressNotAvailable($sys),
+        Kind::denied => .denied($sys),
         Kind::noFiles => .tooManyFiles($sys),
         Kind::invalid => .invalid(sysText($sys)),
         // an OS timeout on a live connection (keepalive, retransmits) means the peer is gone

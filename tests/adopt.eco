@@ -270,7 +270,7 @@ test connect_by_name_with_a_unix_local_says_why
     $unix->local = tcp::Address(unix: '/tmp/libtcp-never-bound.sock');
     result<tcp::Stream, tcp::Error> $r = tcp::Stream::connect(host: 'localhost', 80, ms(2000), $unix);
     assert(failed($r) == 'invalid');
-    string $why = $r->failure()->message();
+    string $why = "{$r->failure()}";
     expect($why == 'a local address binds a TCP connect, not a unix socket', "the reason: {$why}");
 }
 

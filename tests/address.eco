@@ -129,7 +129,7 @@ test tcp_a_nul_byte_never_reaches_c
     string $host = "localhost\0.example.com";
     expect(failed(tcp::resolve($host, 80, ms(10000))) == 'invalid', 'a host name with a NUL is refused');
     expect(failed(tcp::Stream::connect(host: $host, 80, ms(2000))) == 'invalid', 'and by a connect to a name');
-    expect(failed(tcp::Listener::bind(host: $host, 0)) == 'invalid', 'and by a bind to a name');
+    expect(failed(tcp::Listener::bind(host: $host, 0, ms(10000))) == 'invalid', 'and by a bind to a name');
     expect(failed(tcp::Address::parse("127.0.0.1\0junk", 80)) == 'invalid', 'a numeric address with a NUL too');
     expect(failed(tcp::Address::parse("127.0.0.1\0:80")) == 'invalid', 'and host:port with one in the host');
 }
@@ -179,4 +179,16 @@ test tcp_a_lookup_refuses_ipv4_shorthands_as_names
         die("resolve: {$e}");
     }
     expect($lo->count() == 1 && $lo[0]->host() == '127.0.0.1', 'a dotted quad still resolves to itself');
+}
+
+test tcp_a_unix_address_never_has_a_port
+{
+    tcp::Address $a = tcp::Address(unix: '/tmp/a.sock');
+    assert($a->with(port: 80) == $a, 'another port leaves it the same');
+    tcp::Address $any = tcp::Address(any: 80, .unix);
+    tcp::Address $loop = tcp::Address(loopback: 80, .unix);
+    assert($any->port == 0 && $any == tcp::Address(unix: ''), 'any is an unnamed one');
+    assert($loop->port == 0 && $loop == $any, 'and so is loopback');
+    expect(failed(tcp::Listener::bind($any)) == 'invalid', 'a bind refuses it');
+    expect(failed(tcp::Stream::connect($any, ms(1000))) == 'invalid', 'and a connect');
 }

@@ -98,14 +98,14 @@ tcp::Deadline $by = tcp::Deadline(ms: 1000);
 
 ## Listen and accept
 
-`bind` takes an address, or a host and a port. The host form resolves for listening and binds the first address that takes.
+`bind` takes an address, or a host and a port. The host form resolves for listening, before its deadline, and binds the first address that takes. A numeric host needs no lookup.
 
 ```echo
 tcp::Listener $l = guard tcp::Listener::bind(tcp::Address(loopback: 0)) else ($e) {
     die("{$e}");
 }
 
-tcp::Listener $l = guard tcp::Listener::bind(host: '127.0.0.1', 8080) else ($e) {
+tcp::Listener $l = guard tcp::Listener::bind(host: '127.0.0.1', 8080, tcp::Deadline(ms: 2000)) else ($e) {
     die("{$e}");
 }
 ```
@@ -246,18 +246,22 @@ The cases are what a caller branches on. `"{$e}"` is the sentence. `name()` is t
 | Case | Means |
 |---|---|
 | `eof` | the peer closed cleanly, and more was wanted |
-| `timeout` | a connect or a write ran out of time |
+| `timeout` | a connect, a write, a lookup or a `readExactly` ran out of time |
 | `closed` | this side closed the handle, or shut that direction |
 | `broken` | an earlier write failed partway |
 | `refused` | nothing listens at the address |
 | `reset` | the peer reset the connection, or it died another way |
 | `unreachable` | no route to the host or its network |
 | `addressInUse` | the address is already taken |
+| `addressNotAvailable` | the address is not one of this machine's |
+| `denied` | the system does not allow it: a port below 1024, a path this user may not use |
 | `tooManyFiles` | the process or the system is out of descriptors |
 | `resolve` | the host name did not resolve |
 | `invalid` | a port out of range, an empty host, an address that does not parse |
 | `os` | anything else, with the OS sentence |
-| `tooLarge` | a message over a reader's `max` |
+| `tooLarge` | more bytes than a limit allows: a reader's `max`, an outbox's `limit`, a `readAll` past its `max` |
+| `unsupported` | the kernel cannot send this file straight from the disk: read it and write it |
+| `layer` | a layer over the connection failed, a TLS handshake say |
 
 `gone()` is eof or reset: nothing more will come, and nothing sent will reach it. `sys()` is the failed system call behind the cases that carry one.
 
@@ -292,7 +296,7 @@ Keep one `$events` across waits. Its room is reused, so a wait allocates nothing
 
 `Stream`, `Listener`, and `Connecting` are `Pollable`. Token `0xFFFFFFFFFFFFFFFF` is the poller's own and is refused.
 
-`Waker` is the piece a poller is woken with, and it works on its own too: a timed wait across threads, which the standard library's `condition` does not have. One thread calls `wait($by)`, another `wake()`. A wake stays until `reset()`, so one that comes before the wait is not lost.
+`Waker` is the piece a poller is woken with, and it works on its own too: a timed wait across threads, which the standard library's `condition` does not have. One thread calls `wait($by)`, true once signalled and false when the deadline passed first, another `wake()`. A wake stays until `reset()`, so one that comes before the wait is not lost.
 
 ## Outbox
 
@@ -335,7 +339,7 @@ string? $body = guard $r->exactly($stream, $n as usize, tcp::Deadline(ms: 1000))
 };
 ```
 
-`exactly($n)` and `until($delim)` wait. `tryExactly` and `tryUntil` never wait: a reactor calls them until they answer null. Bytes read past a message stay buffered for the next one. `rest()` hands them over whole, to a TLS layer after a plaintext start.
+`exactly` and `until` with a source and a deadline wait. `tryExactly` and `tryUntil` take a source and never wait: a reactor calls them until they answer null. `exactly($n)` and `until($delim)` alone read only what is buffered already. Bytes read past a message stay buffered for the next one. `rest()` hands them over whole, to a TLS layer after a plaintext start.
 
 `window` is the same bytes as `peek`, without a copy. Valid until the reader next reads, skips, or takes.
 
@@ -388,7 +392,7 @@ if ($a->status == 101 && $a->has('Upgrade', 'websocket')) {
     string $early = $in->rest();
     // the connection is the new protocol's now, starting with $early
 }
-string $body = guard tcp::http1::body($stream, $in, $dec, 1 << 20, tcp::Deadline(ms: 5000)) else ($e) {
+string $body = guard tcp::http1::body($stream, $in, $dec, max: 1 << 20, tcp::Deadline(ms: 5000)) else ($e) {
     die("{$e}");
 }
 ```
@@ -398,6 +402,8 @@ string $body = guard tcp::http1::body($stream, $in, $dec, 1 << 20, tcp::Deadline
 `answer` reads past interim 1xx answers to the final one, or to a `101`. The reader's `max` caps the head. Bytes past the head stay in the reader: after a `101`, `rest()` is the start of the protocol switched to. `parse` is the same reading for a head you already have.
 
 `body` reads the rest by the framing the head says (`Answer::framing`): none for 1xx, 204 and 304, chunked when the last transfer coding is, `Content-Length`, or up to the close. Chunks come out decoded and trailers are dropped. `$max` caps the body (`.tooLarge`), the reader's `max` caps the trailers, and a close partway through is `.truncated`. The answer to a HEAD and a 2xx to a CONNECT have none: the decoder knows the method.
+
+A send that fails is `.transport`, a passed deadline too (`'transport:timeout'`): `.timeout` is always an answer that did not come. `gone()` and `cause()` work as they do on a frame error.
 
 These calls wait. Bytes past a body stay in the reader, so a connection can carry the next request when `$dec->reusable()` says so: take a new decoder for it. A reactor drives the `Decoder` itself.
 
@@ -458,6 +464,17 @@ tcp::Link $link = $stream;
 guard $poller->add(link: $link, 1, $link->needs(.read) ?? .read, .oneshot);
 ```
 
+`Reader`, `Outbox`, frames and `http1` take a `Source` or a `Sink`, and an Echo interface cannot extend another, so a `Link` is not one by itself. `Linked` makes it one:
+
+```echo
+tcp::Linked $io = tcp::Linked($link);
+string? $line = guard $in->until($io, "\n", tcp::Deadline(ms: 1000)) else ($e) {
+    die("{$e}");
+}
+```
+
+It keeps nothing of its own, so make one where you need it. It is a `Pollable` too.
+
 What a layer adds, and what a plain stream answers:
 
 - **`tryHandshake`** goes as far as it can without waiting, and is true once it is done. A plain stream is done from the start.
@@ -481,7 +498,16 @@ An `Acceptor` makes a `Link` of an accepted `Stream`: `wrap` is where a TLS serv
 - `frame::Reader::idle()` is the field `$idle`.
 - The fields of `http1::Answer` and `http1::Field` are `const`.
 - An empty delimiter for `Reader::until` is `.invalid`. It used to stop a debug build, and find empty messages for ever in a release build.
-- New: `Error::ended()` is true for `eof`.
+- `message()` is gone from `tcp::Error`, `frame::Error` and `http1::Error`. Write `"{$e}"`.
+- `Error` has two more cases, `denied` and `addressNotAvailable`, which used to be `os`. A `match` without an `else` needs both.
+- `Listener::bind(host:, $port)` takes a deadline before its options: the lookup is bounded now.
+- `Waker::wait` answers a `result<bool, Error>`: a wait that failed is no longer a timeout.
+- `http1::Decoder` always takes its `method:`. Without it, the answer to a HEAD waited for a body.
+- `http1::body` labels its cap: `max: $max`.
+- `http1::send` reports a passed deadline as `.transport(.timeout)`, not `.timeout`.
+- `http1::Answer` starts with a `$version` (`http1::Version`), also in its constructor.
+- `Address::with(port:)` leaves a unix address as it is, and `Address(any:)` and `Address(loopback:)` with `.unix` have port 0.
+- New: `Error::ended()` is true for `eof`, `http1::Error` has `gone()` and `cause()`, and `Linked` takes a `Link` to a `Reader`, an `Outbox`, frames and `http1`.
 
 ## Working here
 

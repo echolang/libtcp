@@ -275,7 +275,7 @@ void tcp_wake_drain(int64_t w);
 void tcp_wake_close(int64_t w);
 
 /* wait until w is signalled or timeout_ms passes: 1 signalled, 0 timed out, TCP_ERR */
-int32_t tcp_wake_wait(int64_t w, int32_t timeout_ms);
+int32_t tcp_wake_wait(int64_t w, int32_t timeout_ms, tcp_err *err);
 
 /* the OS text for a failure into buf (always terminated); returns its length */
 int32_t tcp_error_text(int32_t kind, int32_t code, char *buf, int32_t len);

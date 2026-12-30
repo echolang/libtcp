@@ -360,10 +360,7 @@ public class Stream : Source, Sink, Pollable, Link
         }
 
         // any count is fine, the rest of the file too: one call sends a part of it anyway
-        uint64 $most = std::math::MAX_INT64 as uint64;
-        if ($count < $most) {
-            $most = $count;
-        }
+        uint64 $most = std::math::min($count, std::math::MAX_INT64 as uint64);
         tcp_err $err = tcp_err();
         int64 $put = tcp_send_file($this->fd, $file, $offset as int64, $most as int64, &$err);
         bool $closed = $this->leave();
@@ -725,7 +722,7 @@ public class Stream : Source, Sink, Pollable, Link
 
         $h = $head->data();
         $b = $body->data();
-        usize $inHead = $this->clip($from, $headSize);
+        usize $inHead = std::math::min($from, $headSize);
         usize $inBody = $from - $inHead;
         tcp_err $err = tcp_err();
         int64 $put = tcp_try_sendv($this->fd, $h:$ + $inHead, ($headSize - $inHead) as int64, $b:$ + $inBody, ($body->size() - $inBody) as int64, &$err);
@@ -776,7 +773,7 @@ public class Stream : Source, Sink, Pollable, Link
             }
             $first = false;
 
-            usize $inHead = $this->clip($off, $headSize);
+            usize $inHead = std::math::min($off, $headSize);
             usize $inBody = $off - $inHead;
             $put = tcp_sendv($this->fd, $h:$ + $inHead, ($headSize - $inHead) as int64, $b:$ + $inBody, ($body->size() - $inBody) as int64, $ms, &$err);
             if ($put < 0) {
@@ -805,17 +802,11 @@ public class Stream : Source, Sink, Pollable, Link
             return .error(.closed);
         }
 
-        usize $grow = $most;
-        if ($grow > READ_BIG) {
-            $grow = READ_BIG;
-        }
+        usize $grow = std::math::min($most, READ_BIG);
         if ($into->room() < $grow) {
             $into->reserve($into->size() + $grow);
         }
-        usize $ask = $most;
-        if ($ask > $into->room()) {
-            $ask = $into->room();
-        }
+        usize $ask = std::math::min($most, $into->room());
         tcp_err $err = tcp_err();
         Deadline $until = guard $by else {
             int64 $now = tcp_try_recv($this->fd, $into->spare(), $ask as int64, &$err);
@@ -907,16 +898,5 @@ public class Stream : Source, Sink, Pollable, Link
             return .error(.invalid(LOCAL_NOT_UNIX));
         }
         return .ok($local);
-    }
-
-    /**
-     * How much of an offset across a head and body falls in the head.
-     */
-    private const function clip(usize $off, usize $headSize) : usize
-    {
-        if ($off < $headSize) {
-            return $off;
-        }
-        return $headSize;
     }
 }

@@ -1309,13 +1309,13 @@ void tcp_wake_drain(int64_t w)
     } while (got > 0 || (got < 0 && errno == EINTR));
 }
 
-int32_t tcp_wake_wait(int64_t w, int32_t timeout_ms)
+int32_t tcp_wake_wait(int64_t w, int32_t timeout_ms, tcp_err *err)
 {
     if (w == 0) {
-        return TCP_ERR;
+        return (int32_t)fail(err, EBADF);
     }
 
-    return (int32_t)wait_for((int)tcp_wake_handle(w), POLLIN, deadline_of(timeout_ms), -1, NULL);
+    return (int32_t)wait_for((int)tcp_wake_handle(w), POLLIN, deadline_of(timeout_ms), -1, err);
 }
 
 void tcp_wake_close(int64_t w)

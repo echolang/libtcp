@@ -149,9 +149,8 @@ internal function connectAll(const array<Address>& $addrs, Deadline $by, StreamO
             }
             uint64 $token = $racing->count() as uint64;
             $racing[] = $c;
-            status<Error> $added = $poller->add($c, $token, .write, .oneshot);
-            if (!$added->has_value()) {
-                $last = $added->failure();
+            guard $poller->add($c, $token, .write, .oneshot) else ($e) {
+                $last = $e;
                 $c->close();
                 continue;
             }
@@ -170,10 +169,9 @@ internal function connectAll(const array<Address>& $addrs, Deadline $by, StreamO
         if ($next < $order->count()) {
             $until = $by->earlier(Deadline(at: $nextStart));
         }
-        status<Error> $waited = $poller->wait($events, $until);
-        if (!$waited->has_value()) {
+        guard $poller->wait($events, $until) else ($e) {
             abandon($poller, $racing);
-            return .error($waited->failure());
+            return .error($e);
         }
 
         foreach ($events as $ev) {
@@ -230,7 +228,7 @@ internal function interleave(const array<Address>& $addrs) : array<Address>
     Family $first = $addrs[0]->family;
     array<Address> $mine = array<Address>();
     array<Address> $other = array<Address>();
-    foreach ($addrs as $a) {
+    foreach ($addrs as const &$a) {
         if ($a->family == $first) {
             $mine[] = $a;
         } else {

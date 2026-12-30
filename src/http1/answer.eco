@@ -33,8 +33,18 @@ public enum Framing
     case close;
 }
 
+/**
+ * The version a peer answered with.
+ */
+public enum Version
+{
+    case http10;
+    case http11;
+}
+
 public struct Answer
 {
+    public const Version $version;
     public const int32 $status;
     public const string $reason;
     public const array<Field> $fields;
@@ -58,21 +68,9 @@ public struct Answer
      */
     public const function has(const string& $name, const string& $token) : bool
     {
-        foreach ($this->fields as const &$f) {
-            if (!str::iequals($f->name, $name)) {
-                continue;
-            }
-            // most fields hold one value: nothing to split
-            if ($f->value->find(',') == $f->value->size()) {
-                if (str::iequals(str::trim($f->value), $token)) {
-                    return true;
-                }
-                continue;
-            }
-            foreach (str::split($f->value, ',')->owned() as const &$piece) {
-                if (str::iequals(str::trim($piece), $token)) {
-                    return true;
-                }
+        foreach ($this->items($name) as const &$item) {
+            if (str::iequals($item, $token)) {
+                return true;
             }
         }
         return false;
@@ -144,6 +142,7 @@ public struct Answer
             if (!str::iequals($f->name, $name)) {
                 continue;
             }
+            // most fields hold one value: nothing to split
             if ($f->value->find(',') == $f->value->size()) {
                 $out[] = str::trim($f->value);
                 continue;
@@ -220,7 +219,11 @@ public function parse(const string& $head) : result<Answer, Error>
         $fields[] = Field($name, $value);
     }
 
-    return .ok(Answer($status as int32, $reason, $fields));
+    Version $version = .http11;
+    if ($line->starts('HTTP/1.0 ')) {
+        $version = .http10;
+    }
+    return .ok(Answer($version, $status as int32, $reason, $fields));
 }
 
 /**
@@ -255,7 +258,7 @@ public function answer<S : tcp::Source>(S $src, tcp::Reader $in, Decoder& $dec, 
  * dropped; trailers over the reader's `max` are `.tooLarge` too. Bytes past the body stay in
  * `$in`, and `$dec->reusable()` says whether the connection can carry the next request.
  */
-public function body<S : tcp::Source>(S $src, tcp::Reader $in, Decoder& $dec, usize $max, tcp::Deadline $by) : result<string, Error>
+public function body<S : tcp::Source>(S $src, tcp::Reader $in, Decoder& $dec, max: usize $max, tcp::Deadline $by) : result<string, Error>
 {
     string $out = '';
     bool $first = true;

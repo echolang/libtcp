@@ -124,6 +124,77 @@ public interface Link
 }
 
 /**
+ * A `Link` as the `Source`, `Sink` and `Pollable` it is: an interface cannot extend another, so a
+ * `Reader`, an `Outbox`, frames and `http1` take this where they would take a `Stream`. It keeps
+ * no state of its own, so any number may stand for one link, and the link may be used beside it.
+ */
+#[atomic]
+public class Linked : Source, Sink, Pollable
+{
+    private Link $link;
+
+    public constructor(Link $link)
+    {
+        $this->link = $link;
+    }
+
+    public function read(string& $into, usize $most, Deadline $by) : result<usize?, Error>
+    {
+        return $this->link->read($into, $most, $by);
+    }
+
+    public function tryRead(string& $into, usize $most) : result<usize?, Error>
+    {
+        return $this->link->tryRead($into, $most);
+    }
+
+    public function write(const string& $bytes, Deadline $by) : status<Error>
+    {
+        return $this->link->write($bytes, $by);
+    }
+
+    public function write(const string& $head, const string& $body, Deadline $by) : status<Error>
+    {
+        return $this->link->write($head, $body, $by);
+    }
+
+    public function tryWrite(const string& $bytes, usize $from = 0) : result<usize?, Error>
+    {
+        return $this->link->tryWrite($bytes, $from);
+    }
+
+    public function tryFlush() : result<bool, Error>
+    {
+        return $this->link->tryFlush();
+    }
+
+    public const function handle() : int64
+    {
+        return $this->link->handle();
+    }
+
+    public const function closed() : bool
+    {
+        return $this->link->closed();
+    }
+
+    public const function needs(Interest? $want) : Interest?
+    {
+        return $this->link->needs($want);
+    }
+
+    public const function watched(const Poller& $by) : void
+    {
+        $this->link->watched($by);
+    }
+
+    public const function unwatched(const Poller& $by) : void
+    {
+        $this->link->unwatched($by);
+    }
+}
+
+/**
  * What a server puts between accepting a connection and serving it: a TLS server wraps each one in
  * a session of its own. Used by every accepting thread at once.
  */
@@ -134,36 +205,4 @@ public interface Acceptor
      * does. A failure closes the stream.
      */
     function wrap(Stream $stream) : result<Link, Error>;
-}
-
-/**
- * Append at most `$most` bytes of the open file `$file` from `$offset` onto `$into`, not using the
- * file's own position: how many, 0 at its end. Fewer than `$most` does not mean the end: call
- * again from where it stopped. On Windows the position moves during
- * the call and is put back: no other thread may read the file by its position meanwhile, and the
- * same goes for `Link::trySendFile`.
- */
-public function readFileAt(int32 $file, uint64 $offset, usize $most, string& $into) : result<usize, Error>
-{
-    // a huge `$most` must not reserve what the file does not have. a small one is not worth asking for
-    usize $ask = $most;
-    if ($ask > READ_BIG) {
-        usize $left = tcp_file_left($file, $offset as int64) as usize;
-        if ($left < READ_BIG) {
-            $left = READ_BIG;
-        }
-        if ($ask > $left) {
-            $ask = $left;
-        }
-    }
-    if ($into->room() < $ask) {
-        $into->reserve($into->size() + $ask);
-    }
-    tcp_err $err = tcp_err();
-    int64 $got = tcp_read_file($file, $offset as int64, $into->spare(), $ask as int64, &$err);
-    if ($got < 0) {
-        return .error(failure(.file, $err));
-    }
-    $into->commit($got as usize);
-    return .ok($got as usize);
 }

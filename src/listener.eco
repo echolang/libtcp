@@ -122,16 +122,17 @@ public class Listener : Pollable
     }
 
     /**
-     * Resolve `$host` for listening and bind the first address that takes. Every interface is
+     * Resolve `$host` for listening and bind the first address that takes. The deadline bounds the
+     * lookup, `.timeout` when it passes first; a numeric host needs none. Every interface is
      * spelled out, `0.0.0.0` or `::`: an empty host is refused, so nothing listens wider than
      * it asked.
      */
-    public static function bind(host: const string& $host, uint16 $port, ListenOptions $options = ListenOptions()) : result<Listener, Error>
+    public static function bind(host: const string& $host, uint16 $port, Deadline $by, ListenOptions $options = ListenOptions()) : result<Listener, Error>
     {
-        array<Address> $addrs = try lookup($host, $port, passive: true);
+        array<Address> $addrs = try resolveFor($host, $port, $by, passive: true);
 
         Error $last = .invalid("{$host} has no address to listen on");
-        foreach ($addrs as $a) {
+        foreach ($addrs as const &$a) {
             result<Listener, Error> $tried = Listener::bind($a, $options);
             if ($tried->has_value()) {
                 return $tried;

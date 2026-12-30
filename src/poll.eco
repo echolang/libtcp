@@ -409,12 +409,17 @@ public class Waker
     }
 
     /**
-     * Wait until it is signalled or the deadline passes: true when signalled. It stays
-     * signalled; `reset` makes it quiet.
+     * Wait until it is signalled or the deadline passes: true when signalled, false when the
+     * deadline passed first. It stays signalled; `reset` makes it quiet.
      */
-    public function wait(Deadline $by) : bool
+    public function wait(Deadline $by) : result<bool, Error>
     {
-        return tcp_wake_wait($this->wake, $by->ms()) == 1;
+        tcp_err $err = tcp_err();
+        int32 $rc = tcp_wake_wait($this->wake, $by->ms(), &$err);
+        if ($rc < 0) {
+            return .error(failure(.wake, $err));
+        }
+        return .ok($rc == 1);
     }
 
     public const function handle() : int64

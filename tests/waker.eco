@@ -1,12 +1,23 @@
 use std::thread;
 
+/**
+ * Whether `$w` was signalled within `$n` milliseconds.
+ */
+internal function waited(tcp::Waker $w, int64 $n) : bool
+{
+    bool $woke = guard $w->wait(ms($n)) else ($e) {
+        die("wait: {$e}");
+    }
+    return $woke;
+}
+
 test a_waker_wakes_a_waiting_thread
 {
     tcp::Waker $w = guard tcp::Waker::open() else ($e) {
         die("open: {$e}");
     }
     thread::task<bool> $waiter = guard thread::spawn(function() : bool {
-        return $w->wait(ms(5000));
+        return waited($w, 5000);
     }) else ($e) {
         die($e->message());
     }
@@ -20,7 +31,7 @@ test a_waker_wait_ends_at_the_deadline
     tcp::Waker $w = guard tcp::Waker::open() else ($e) {
         die("open: {$e}");
     }
-    assert(!$w->wait(ms(30)));
+    assert(!waited($w, 30));
 }
 
 test a_wake_before_the_wait_is_kept_until_reset
@@ -29,8 +40,8 @@ test a_wake_before_the_wait_is_kept_until_reset
         die("open: {$e}");
     }
     $w->wake();
-    assert($w->wait(ms(0)));
-    assert($w->wait(ms(0)));
+    assert(waited($w, 0));
+    assert(waited($w, 0));
     $w->reset();
-    assert(!$w->wait(ms(0)));
+    assert(!waited($w, 0));
 }

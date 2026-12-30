@@ -6,27 +6,58 @@
 namespace str;
 
 /**
- * The error's sentence, the same as `Error::message`.
+ * The error as a sentence; a system error names its call, `connect: Connection refused`.
  */
 public function from(const tcp::Error& $e) : string
 {
-    return $e->message();
+    return match ($e) {
+        tcp::Error::eof => 'the peer closed the connection',
+        tcp::Error::timeout => 'timed out',
+        tcp::Error::closed => 'closed',
+        tcp::Error::broken => 'an earlier write failed partway, so the stream cannot be written',
+        tcp::Error::refused($s) => tcp::sysText($s),
+        tcp::Error::reset($s) => tcp::sysText($s),
+        tcp::Error::unreachable($s) => tcp::sysText($s),
+        tcp::Error::addressInUse($s) => tcp::sysText($s),
+        tcp::Error::addressNotAvailable($s) => tcp::sysText($s),
+        tcp::Error::denied($s) => tcp::sysText($s),
+        tcp::Error::tooManyFiles($s) => tcp::sysText($s),
+        tcp::Error::resolve($host, $m) => "resolve {$host}: {$m}",
+        tcp::Error::invalid($why) => $why,
+        tcp::Error::os($s) => tcp::sysText($s),
+        tcp::Error::tooLarge($size) => "a message of {$size} bytes is over the limit",
+        tcp::Error::unsupported => 'this file cannot be sent from the disk',
+        tcp::Error::layer($why) => $why,
+    };
 }
 
 /**
- * The frame error's sentence, the same as `frame::Error::message`.
+ * The frame error as a sentence; a transport error reads as its cause.
  */
 public function from(const tcp::frame::Error& $e) : string
 {
-    return $e->message();
+    return match ($e) {
+        tcp::frame::Error::end => 'the peer ended the conversation',
+        tcp::frame::Error::truncated => 'connection closed in the middle of a frame',
+        tcp::frame::Error::tooLarge($size) => "a frame of {$size} bytes is over the limit",
+        tcp::frame::Error::idle => 'no frame arrived within the idle limit',
+        tcp::frame::Error::transport($cause) => "{$cause}",
+    };
 }
 
 /**
- * The HTTP/1.1 error's sentence, the same as `http1::Error::message`.
+ * The HTTP/1.1 error as a sentence; a transport error reads as its cause.
  */
 public function from(const tcp::http1::Error& $e) : string
 {
-    return $e->message();
+    return match ($e) {
+        tcp::http1::Error::invalid($why) => "not a head to send: {$why}",
+        tcp::http1::Error::malformed($why) => "not an HTTP/1.1 answer: {$why}",
+        tcp::http1::Error::tooLarge($size) => "{$size} bytes are over the limit",
+        tcp::http1::Error::timeout => 'the answer did not arrive in time',
+        tcp::http1::Error::truncated => 'the connection closed in the middle of the answer',
+        tcp::http1::Error::transport($cause) => "{$cause}",
+    };
 }
 
 /**

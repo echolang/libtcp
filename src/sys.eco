@@ -72,7 +72,7 @@ internal extern {
     function tcp_wake_signal(int64 $w) : void;
     function tcp_wake_drain(int64 $w) : void;
     function tcp_wake_close(int64 $w) : void;
-    function tcp_wake_wait(int64 $w, int32 $timeoutMs) : int32;
+    function tcp_wake_wait(int64 $w, int32 $timeoutMs, ptr<tcp_err> $err) : int32;
     function tcp_error_text(int32 $kind, int32 $code, ptr<uint8> $buf, int32 $len) : int32;
     function tcp_poll_open(ptr<tcp_err> $err) : int64;
     function tcp_poll_ctl(int64 $p, int32 $op, int64 $h, uint64 $token, int32 $interest, int32 $oneshot, ptr<tcp_err> $err) : int32;

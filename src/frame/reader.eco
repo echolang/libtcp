@@ -124,11 +124,10 @@ public class Reader
             }
             $first = false;
 
-            result<usize?, tcp::Error> $got = $this->in->fillFor($src, $this->need(), $until);
-            if (!$got->has_value()) {
-                return .error($this->failed($got->failure()));
-            }
             // null: the wait ran out; the checks at the top say what that means
+            guard $this->in->fillFor($src, $this->need(), $until) else ($e) {
+                return .error($this->failed($e));
+            }
         }
     }
 
@@ -145,15 +144,11 @@ public class Reader
             if ($ready != null) {
                 return .ok($ready);
             }
-            if ($this->in->ended()) {
-                return .error($this->endOfStream());
-            }
 
-            result<usize?, tcp::Error> $got = $this->in->fillFor($src, $this->need(), null);
-            if (!$got->has_value()) {
-                return .error($this->failed($got->failure()));
+            usize? $got = guard $this->in->fillFor($src, $this->need(), null) else ($e) {
+                return .error($this->failed($e));
             }
-            if ($got->unwrap() == null) {
+            if ($got == null) {
                 if ($this->idleAt()->passed()) {
                     return .error(.idle);
                 }

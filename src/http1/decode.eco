@@ -57,7 +57,7 @@ public struct Decoder
      * body whatever its fields say, and neither has a 2xx to a CONNECT, which turns the
      * connection into a tunnel.
      */
-    public constructor(method: const string& $method = 'GET')
+    public constructor(method: const string& $method)
     {
         $this->bodiless = $method == 'HEAD';
         $this->tunnel = $method == 'CONNECT';
@@ -95,15 +95,15 @@ public struct Decoder
                 continue;
             }
 
-            try $this->begin($a, $raw->starts('HTTP/1.0 '));
+            try $this->begin($a);
             return .ok(mv $a);
         }
     }
 
     /**
-     * Sets the decoder up for the body after `$a`'s head; `$old` when it came from HTTP/1.0.
+     * Sets the decoder up for the body after `$a`'s head.
      */
-    private function begin(const Answer& $a, bool $old) : status<Error>
+    private function begin(const Answer& $a) : status<Error>
     {
         // a 101 has none already, like every 1xx
         Framing $f = try $a->framing();
@@ -113,7 +113,7 @@ public struct Decoder
             $f = .none;
         }
 
-        $this->last = $tunneled || closes($a, $old);
+        $this->last = $tunneled || closes($a);
         $this->framing = $f;
         $this->answer = $a;
         match ($f) {
@@ -160,12 +160,9 @@ public struct Decoder
             }
 
             if ($at == Stage::length || $at == Stage::toClose || $at == Stage::chunkData) {
-                usize $n = $in->buffered();
-                if ($n > $most - $put) {
-                    $n = $most - $put;
-                }
-                if ($at != Stage::toClose && ($n as uint64) > $this->left) {
-                    $n = $this->left as usize;
+                usize $n = std::math::min($in->buffered(), $most - $put);
+                if ($at != Stage::toClose) {
+                    $n = std::math::min($n as uint64, $this->left) as usize;
                 }
                 if ($n == 0) {
                     break;
@@ -309,11 +306,12 @@ public struct Decoder
 }
 
 /**
- * True when nothing may follow `$a` on its connection, going by its head alone; `$old` when it came
- * from HTTP/1.0, whose peers have to ask for the connection to stay.
+ * True when nothing may follow `$a` on its connection, going by its head alone. An
+ * HTTP/1.0 peer has to ask for the connection to stay.
  */
-internal function closes(const Answer& $a, bool $old) : bool
+internal function closes(const Answer& $a) : bool
 {
+    bool $old = $a->version == Version::http10;
     if ($a->status == 101 || $a->has('Connection', 'close')) {
         return true;
     }

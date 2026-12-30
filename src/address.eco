@@ -67,17 +67,18 @@ public struct Address
     }
 
     /**
-     * The loopback address on `$port`: 127.0.0.1, or ::1 for `.v6`.
+     * The loopback address on `$port`: 127.0.0.1, or ::1 for `.v6`. A unix socket has none:
+     * `.unix` makes an unnamed one, which a bind and a connect refuse.
      */
     public constructor(loopback: uint16 $port, Family $family = .v4)
     {
         $this->family = $family;
-        $this->port = $port;
+        $this->port = portFor($family, $port);
         $this->scope = 0;
         $this->path = '';
         if ($family == Family::v6) {
             $this->bytes[15] = 1;
-        } else {
+        } else if ($family == Family::v4) {
             $this->bytes[0] = 127;
             $this->bytes[3] = 1;
         }
@@ -85,12 +86,12 @@ public struct Address
 
     /**
      * Every interface on `$port`: 0.0.0.0, or :: for `.v6` (which a dual-stack listener also
-     * takes IPv4 connections on).
+     * takes IPv4 connections on). `.unix` makes an unnamed unix socket, as `loopback:` does.
      */
     public constructor(any: uint16 $port, Family $family = .v4)
     {
         $this->family = $family;
-        $this->port = $port;
+        $this->port = portFor($family, $port);
         $this->scope = 0;
         $this->path = '';
     }
@@ -169,12 +170,12 @@ public struct Address
     }
 
     /**
-     * The same address on another port.
+     * The same address on another port. A unix socket has none, and stays as it is.
      */
     public const function with(port: uint16 $port) : Address
     {
         tcp_addr $raw = $this->raw();
-        $raw->port = $port;
+        $raw->port = portFor($this->family, $port);
         return Address(raw: $raw);
     }
 
@@ -248,6 +249,17 @@ public struct Address
         $h = hash::combine($h, hash::of($this->path));
         return hash::bytes(&$this->bytes[0], 16, $h);
     }
+}
+
+/**
+ * `$port`, or 0 for a unix socket, which has none.
+ */
+internal function portFor(Family $family, uint16 $port) : uint16
+{
+    if ($family == Family::unix) {
+        return 0;
+    }
+    return $port;
 }
 
 /**
@@ -389,7 +401,7 @@ internal function portOf(const string& $digits) : uint16?
     usize $size = $digits->size();
     uint32 $n = 0;
     usize $i = 0;
-    while ($i < $size && $digits->byte($i) >= DIGIT_0 && $digits->byte($i) <= DIGIT_9) {
+    while ($i < $size && digitByte($digits->byte($i))) {
         law::invariant($i <= $size);
         law::invariant(digitsFrom($digits, $size) == digitsFrom($digits, $size - $i)
             && worthFrom($digits, $size, 0) == worthFrom($digits, $size - $i, $n));
@@ -416,11 +428,9 @@ operator (Address $l) != (Address $r) : bool
 }
 
 /**
- * The addresses `$host` resolves to for `$port`, in the order the system prefers them, or with
- * `passive` the ones to listen on. A numeric host resolves to itself without a lookup. No deadline
- * bounds it: `resolve` runs it on a thread of its own.
+ * `.invalid` unless `$host` may be looked up: not empty, no NUL byte, and no IPv4 shorthand.
  */
-internal function lookup(const string& $host, uint16 $port, passive: bool $passive) : result<array<Address>, Error>
+internal function hostName(const string& $host) : status<Error>
 {
     if ($host->empty()) {
         return .error(.invalid('a host is needed: 0.0.0.0 or :: for every interface'));
@@ -429,6 +439,17 @@ internal function lookup(const string& $host, uint16 $port, passive: bool $passi
     if (endsInNumber($host) && !dottedQuad($host)) {
         return .error(.invalid("not a host name, and not a dotted IPv4 address: {$host}"));
     }
+    return .ok;
+}
+
+/**
+ * The addresses `$host` resolves to for `$port`, in the order the system prefers them, or with
+ * `passive` the ones to listen on. A numeric host resolves to itself without a lookup. No deadline
+ * bounds it: `Lookup` runs it on a thread of its own.
+ */
+internal function lookup(const string& $host, uint16 $port, passive: bool $passive) : result<array<Address>, Error>
+{
+    try hostName($host);
 
     string $name = cstrOf($host);
     array<tcp_addr> $raw = arr::room<tcp_addr>(RESOLVE_MAX as usize);
@@ -448,7 +469,7 @@ internal function lookup(const string& $host, uint16 $port, passive: bool $passi
 
     $raw->commit($n as usize);
     array<Address> $out = arr::room<Address>($n as usize);
-    foreach ($raw as $a) {
+    foreach ($raw as const &$a) {
         $out[] = Address(raw: $a);
     }
     return .ok($out);

@@ -74,13 +74,14 @@ public struct Head
 
 /**
  * Writes `$head` and then `$body` onto `$to` as one gathered write, before the deadline. A body
- * needs its `Content-Length` among the fields.
+ * needs its `Content-Length` among the fields. A write that fails is `.transport`, a passed
+ * deadline too: `.timeout` is an answer that did not come.
  */
 public function send<W : tcp::Sink>(W $to, const Head& $head, const string& $body, tcp::Deadline $by) : status<Error>
 {
     string $wire = try $head->render();
     guard $to->write($wire, $body, $by) else ($e) {
-        return .error(wrap($e));
+        return .error(.transport($e));
     }
     return .ok;
 }
@@ -115,7 +116,7 @@ internal function tokenEnd(const string& $s) : usize
 #[inline]
 internal function tokenByte(uint8 $c) : bool
 {
-    bool $alnum = ($c >= DIGIT_0 && $c <= DIGIT_9) || ($c >= UPPER_A && $c <= UPPER_Z) || ($c >= LOWER_A && $c <= LOWER_Z);
+    bool $alnum = digitByte($c) || ($c >= UPPER_A && $c <= UPPER_Z) || ($c >= LOWER_A && $c <= LOWER_Z);
     // ! # $ % & ' * + - . ^ _ ` | ~
     bool $mark = $c == 33 || ($c >= 35 && $c <= 39) || $c == 42 || $c == 43 || $c == 45 || $c == 46 || $c == 94 || $c == 95 || $c == 96 || $c == 124 || $c == 126;
     return $alnum || $mark;

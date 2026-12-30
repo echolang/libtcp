@@ -1548,13 +1548,13 @@ void tcp_wake_drain(int64_t w)
     InterlockedExchange(&it->pending, 0);
 }
 
-int32_t tcp_wake_wait(int64_t w, int32_t timeout_ms)
+int32_t tcp_wake_wait(int64_t w, int32_t timeout_ms, tcp_err *err)
 {
     if (w == 0) {
-        return TCP_ERR;
+        return (int32_t)fail(err, WSAEBADF);
     }
 
-    return (int32_t)wait_for((SOCKET)tcp_wake_handle(w), 0, deadline_of(timeout_ms), INVALID_SOCKET, NULL);
+    return (int32_t)wait_for((SOCKET)tcp_wake_handle(w), 0, deadline_of(timeout_ms), INVALID_SOCKET, err);
 }
 
 void tcp_wake_close(int64_t w)

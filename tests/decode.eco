@@ -203,7 +203,7 @@ test decode_body_appends_into_the_callers_buffer
 {
     tcp::Reader $in = tcp::Reader();
     $in->feed("HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nhello");
-    tcp::http1::Decoder $dec = tcp::http1::Decoder();
+    tcp::http1::Decoder $dec = tcp::http1::Decoder(method: 'GET');
     tcp::http1::Answer? $a = guard $dec->head($in) else ($e) {
         die("head: {$e}");
     }
@@ -273,7 +273,7 @@ test decode_a_101_is_the_head_and_leaves_the_new_protocol
 
     tcp::Reader $in = tcp::Reader();
     $in->feed("HTTP/1.1 101 Switching Protocols\r\n\r\n");
-    tcp::http1::Decoder $dec = tcp::http1::Decoder();
+    tcp::http1::Decoder $dec = tcp::http1::Decoder(method: 'GET');
     tcp::http1::Answer? $a = guard $dec->head($in) else ($e) {
         die("head: {$e}");
     }
@@ -398,7 +398,7 @@ test decode_the_head_is_returned_again_once_read
 {
     tcp::Reader $in = tcp::Reader();
     $in->feed("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-    tcp::http1::Decoder $dec = tcp::http1::Decoder();
+    tcp::http1::Decoder $dec = tcp::http1::Decoder(method: 'GET');
     assert($dec->framing() == null);
     tcp::http1::Answer? $first = guard $dec->head($in) else ($e) {
         die("head: {$e}");
@@ -427,7 +427,7 @@ test decode_over_a_nonblocking_stream_driven_by_a_poller
 
     tcp::Reader $in = tcp::Reader();
     array<string> $bodies = array<string>();
-    tcp::http1::Decoder $dec = tcp::http1::Decoder();
+    tcp::http1::Decoder $dec = tcp::http1::Decoder(method: 'GET');
     string $body = '';
     bool $ended = false;
     tcp::Deadline $by = ms(5000);
@@ -455,7 +455,7 @@ test decode_over_a_nonblocking_stream_driven_by_a_poller
             assert($dec->reusable());
             $bodies[] = $body;
             $body = '';
-            $dec = tcp::http1::Decoder();
+            $dec = tcp::http1::Decoder(method: 'GET');
         }
         if ($ended) {
             break;
@@ -465,4 +465,12 @@ test decode_over_a_nonblocking_stream_driven_by_a_poller
     assert($bodies[0] == 'wiki');
     assert($bodies[1] == 'end');
     status<tcp::Error> $removed = $poller->remove($p->client);
+}
+
+test decode_an_answer_says_its_version
+{
+    tcp::http1::Answer $old = guard tcp::http1::parse("HTTP/1.0 200 OK");
+    tcp::http1::Answer $new = guard tcp::http1::parse("HTTP/1.1 200 OK");
+    assert($old->version == tcp::http1::Version::http10);
+    assert($new->version == tcp::http1::Version::http11);
 }

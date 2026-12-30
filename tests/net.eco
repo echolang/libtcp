@@ -153,9 +153,9 @@ test tcp_a_connect_needs_a_port_and_a_host
 
 test tcp_listen_needs_a_host
 {
-    string $why = failed(tcp::Listener::bind(host: '', 0));
+    string $why = failed(tcp::Listener::bind(host: '', 0, ms(10000)));
     expect($why == 'invalid', "an empty host is refused, not every interface: {$why}");
-    tcp::Listener $every = guard tcp::Listener::bind(host: '0.0.0.0', 0) else ($e) {
+    tcp::Listener $every = guard tcp::Listener::bind(host: '0.0.0.0', 0, ms(10000)) else ($e) {
         die("listen on 0.0.0.0: {$e}");
     }
     assert($every->local->port > 0, '0.0.0.0 spells every interface');
@@ -163,12 +163,12 @@ test tcp_listen_needs_a_host
 
 test tcp_a_name_that_does_not_resolve_fails_at_once
 {
-    string $bind = failed(tcp::Listener::bind(host: 'no-such-host.invalid', 0));
+    string $bind = failed(tcp::Listener::bind(host: 'no-such-host.invalid', 0, ms(10000)));
     expect($bind == 'resolve', "listening on an unknown name is a resolve error, not {$bind}");
     string $connect = failed(tcp::Stream::connect(host: 'no-such-host.invalid', 80, ms(1000)));
     expect($connect == 'resolve', "connecting to an unknown name is a resolve error, not {$connect}");
     string $message = match (tcp::resolve('no-such-host.invalid', 80, ms(10000))) {
-        .error($e) => $e->message(),
+        .error($e) => "{$e}",
         else => '',
     };
     expect($message->starts('resolve no-such-host.invalid: '), "the message names the host: {$message}");
@@ -176,7 +176,7 @@ test tcp_a_name_that_does_not_resolve_fails_at_once
 
 test tcp_names_and_borrowed_strings_resolve
 {
-    tcp::Listener $l = guard tcp::Listener::bind(host: '127.0.0.1', 0) else ($e) {
+    tcp::Listener $l = guard tcp::Listener::bind(host: '127.0.0.1', 0, ms(10000)) else ($e) {
         die("listen on 127.0.0.1: {$e}");
     }
     // a window into a longer string has no terminator of its own: the C call needs a copy
@@ -243,7 +243,7 @@ test tcp_errors_carry_the_os_sentence
 {
     tcp::Listener $l = listenLocal();
     string $message = match (tcp::Listener::bind($l->local)) {
-        .error($e) => $e->message(),
+        .error($e) => "{$e}",
         else => '',
     };
     expect($message->starts('bind: '), "a bind error: {$message}");

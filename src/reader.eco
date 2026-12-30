@@ -312,9 +312,6 @@ public class Reader
             if ($ready != null) {
                 return .ok($ready);
             }
-            if ($this->ended) {
-                return .error(.eof);
-            }
 
             usize? $got = try $this->fillFor($src, $n, null);
             if ($got == null) {
@@ -334,9 +331,6 @@ public class Reader
             string? $ready = try $this->until($delim);
             if ($ready != null) {
                 return .ok($ready);
-            }
-            if ($this->ended) {
-                return .error(.eof);
             }
 
             usize? $got = try $this->fillFor($src, 0, null);

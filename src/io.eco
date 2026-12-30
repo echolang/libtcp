@@ -1,7 +1,8 @@
 /**
  * What a byte stream offers, so the layers above it (frames today, TLS or a test double
  * tomorrow) take any of them, not one concrete socket. What a `Poller` watches is `Pollable`
- * (src/poll.eco). `readExactly` and `readAll` are the reads composed from `Source::read`.
+ * (src/poll.eco). `readExactly` and `readAll` are the reads composed from `Source::read`;
+ * `readFileAt` reads what `Link::trySendFile` cannot send.
  */
 
 namespace tcp;
@@ -66,10 +67,7 @@ public function readExactly<S : Source>(S $src, string& $into, usize $n, Deadlin
 
     usize $want = $into->size() + $n;
     while ($into->size() < $want) {
-        usize $ask = $want - $into->size();
-        if ($ask > READ_BIG) {
-            $ask = READ_BIG;
-        }
+        usize $ask = std::math::min($want - $into->size(), READ_BIG);
         usize? $got = try $src->read($into, $ask, $by);
         if ($got == null || ($into->size() < $want && $by->passed())) {
             return .error(.timeout);
@@ -91,15 +89,13 @@ public function readAll<S : Source>(S $src, string& $into, max: usize $max, Dead
         if ($max - $added < $ask) {
             $ask = $max - $added + 1;
         }
-        result<usize?, Error> $got = $src->read($into, $ask, $by);
-        if (!$got->has_value()) {
-            Error $e = $got->failure();
+        usize? $got = guard $src->read($into, $ask, $by) else ($e) {
             if ($e->ended()) {
                 return .ok;
             }
             return .error($e);
         }
-        usize $n = guard $got->unwrap() else {
+        usize $n = guard $got else {
             return .error(.timeout);
         }
         $added = $added + $n;
@@ -110,4 +106,31 @@ public function readAll<S : Source>(S $src, string& $into, max: usize $max, Dead
             return .error(.timeout);
         }
     }
+}
+
+/**
+ * Append at most `$most` bytes of the open file `$file` from `$offset` onto `$into`, not using the
+ * file's own position: how many, 0 at its end. Fewer than `$most` does not mean the end: call
+ * again from where it stopped. On Windows the position moves during the call and is put back: no
+ * other thread may read the file by its position meanwhile, and the same goes for
+ * `Link::trySendFile`.
+ */
+public function readFileAt(int32 $file, uint64 $offset, usize $most, string& $into) : result<usize, Error>
+{
+    // a huge `$most` must not reserve what the file does not have. a small one is not worth asking for
+    usize $ask = $most;
+    if ($ask > READ_BIG) {
+        usize $left = tcp_file_left($file, $offset as int64) as usize;
+        $ask = std::math::min($ask, std::math::max($left, READ_BIG));
+    }
+    if ($into->room() < $ask) {
+        $into->reserve($into->size() + $ask);
+    }
+    tcp_err $err = tcp_err();
+    int64 $got = tcp_read_file($file, $offset as int64, $into->spare(), $ask as int64, &$err);
+    if ($got < 0) {
+        return .error(failure(.file, $err));
+    }
+    $into->commit($got as usize);
+    return .ok($got as usize);
 }

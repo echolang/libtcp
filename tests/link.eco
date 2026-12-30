@@ -349,3 +349,58 @@ test a_whole_file_is_read_in_one_call
     usize $end = guard tcp::readFileAt($f->fd(), 3000000, usize::max(), $into);
     assert($end == 0, 'the end');
 }
+
+test a_linked_link_goes_where_a_stream_does
+{
+    LinkPair $p = linkedPair();
+    tcp::Linked $a = tcp::Linked($p->a);
+    tcp::Linked $b = tcp::Linked($p->b);
+
+    // a line through an outbox and a reader
+    tcp::Outbox $out = tcp::Outbox();
+    guard $out->push("hello\n");
+    guard $out->flush($a);
+    assert($out->empty());
+    tcp::Reader $in = tcp::Reader();
+    string? $line = guard $in->until($b, "\n", ms(5000));
+    assert(($line ?? '') == 'hello');
+
+    // a frame
+    guard tcp::frame::write($a, 'framed', ms(5000));
+    tcp::frame::Reader $frames = tcp::frame::Reader(max: 1024);
+    string? $body = guard $frames->read($b, ms(5000));
+    assert(($body ?? '') == 'framed');
+
+    // an http1 exchange
+    guard tcp::http1::send($a, tcp::http1::Head('GET', '/'), '', ms(5000));
+    string? $head = guard $in->until($b, "\r\n\r\n", ms(5000));
+    assert(($head ?? '') == 'GET / HTTP/1.1');
+    guard $b->write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", ms(5000));
+    tcp::Reader $answers = tcp::Reader();
+    tcp::http1::Decoder $dec = tcp::http1::Decoder(method: 'GET');
+    guard tcp::http1::answer($a, $answers, $dec, ms(5000));
+    string $ok = guard tcp::http1::body($a, $answers, $dec, max: 16, ms(5000));
+    assert($ok == 'ok');
+}
+
+test a_linked_link_on_a_poller
+{
+    tcp::StreamPair $p = connectedPair();
+    tcp::Link $link = $p->server;
+    tcp::Linked $b = tcp::Linked($link);
+    tcp::Poller $poll = guard tcp::Poller::open();
+    guard $poll->add($b, 3, .read);
+    send($p->client, 'x');
+    array<tcp::Event> $events = array<tcp::Event>();
+    guard $poll->wait($events, ms(5000));
+    assert($events->count() == 1 && $events[0]->token == 3 && $events[0]->readable());
+
+    // the stream under it was told who watches: its release leaves the poller first
+    int64 $fd = guard $p->server->release();
+    assert($b->closed(), 'closed as its link is');
+    send($p->client, 'y');
+    guard $poll->wait($events, ms(50));
+    assert($events->empty(), 'the released descriptor is not reported');
+    tcp::Stream $back = guard tcp::Stream::adopt(fd: $fd);
+    $back->close();
+}

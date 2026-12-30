@@ -42,7 +42,7 @@ public class Lookup
      */
     public static function start(const string& $host, uint16 $port) : result<Lookup, Error>
     {
-        return Lookup::begin($host, $port, null);
+        return Lookup::begin($host, $port, null, passive: false);
     }
 
     /**
@@ -51,7 +51,7 @@ public class Lookup
      */
     public static function start(const string& $host, uint16 $port, notify: Poller $poller) : result<Lookup, Error>
     {
-        return Lookup::begin($host, $port, $poller);
+        return Lookup::begin($host, $port, $poller, passive: false);
     }
 
     /**
@@ -93,12 +93,17 @@ public class Lookup
             if ($got != null || $by->passed()) {
                 return .ok($got);
             }
-            $this->done->wait($by);
+            try $this->done->wait($by);
         }
     }
 
-    private static function begin(const string& $host, uint16 $port, Poller? $notify) : result<Lookup, Error>
+    /**
+     * Every `start`. With `passive` the answer is the addresses to listen on.
+     */
+    internal static function begin(const string& $host, uint16 $port, Poller? $notify, passive: bool $passive) : result<Lookup, Error>
     {
+        // refused here, not on a thread
+        try hostName($host);
         Waker $done = try Waker::open();
         thread::channel<result<array<Address>, Error>> $ch = thread::channel<result<array<Address>, Error>>();
         thread::sender<result<array<Address>, Error>> $tx = $ch->tx();
@@ -121,8 +126,8 @@ public class Lookup
             return .error(.os(SysError(.resolve, 0, "{$most} lookups are running already: the resolver is slow or stuck")));
         }
         string $name = $host;
-        thread::handle $worker = guard thread::spawn(function[mv $tx, $name, $port, $done, $notify]() : void {
-            result<array<Address>, Error> $got = lookup($name, $port, passive: false);
+        thread::handle $worker = guard thread::spawn(function[mv $tx, $name, $port, $done, $notify, $passive]() : void {
+            result<array<Address>, Error> $got = lookup($name, $port, passive: $passive);
             Lookup::$running->sub(1);
             $tx->send(mv $got);
             answered($done, $notify);
@@ -152,13 +157,21 @@ internal function answered(Waker $done, Poller? $notify) : void
  */
 public function resolve(const string& $host, uint16 $port, Deadline $by) : result<array<Address>, Error>
 {
+    return resolveFor($host, $port, $by, passive: false);
+}
+
+/**
+ * `resolve`, or with `passive` the addresses to listen on.
+ */
+internal function resolveFor(const string& $host, uint16 $port, Deadline $by, passive: bool $passive) : result<array<Address>, Error>
+{
     // a numeric host is its own answer: nothing to wait for, so no waker and no channel either
     result<Address, Error> $numeric = Address::parse($host, $port);
     if ($numeric->has_value()) {
         return .ok([$numeric->unwrap()]);
     }
 
-    Lookup $l = try Lookup::start($host, $port);
+    Lookup $l = try Lookup::begin($host, $port, null, passive: $passive);
     array<Address>? $got = try $l->result($by);
     array<Address> $addrs = guard $got else {
         return .error(.timeout);

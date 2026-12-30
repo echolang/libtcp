@@ -29,6 +29,11 @@ test tcp_every_error_case_has_its_name
     named(.resolve('nowhere.invalid', 'not known'), 'resolve');
     named(.invalid('no'), 'invalid');
     named(.os($s), 'os');
+    named(.addressNotAvailable($s), 'addressNotAvailable');
+    named(.denied($s), 'denied');
+    named(.tooLarge(5), 'tooLarge');
+    named(.unsupported, 'unsupported');
+    named(.layer('no'), 'layer');
 }
 
 test tcp_an_error_says_when_the_peer_is_gone
@@ -124,6 +129,8 @@ test tcp_every_error_case_answers_sys
     expect(sysCode(.addressInUse(tcp::SysError(.bind, 4, 'd'))) == 4, 'addressInUse');
     expect(sysCode(.tooManyFiles(tcp::SysError(.accept, 5, 'e'))) == 5, 'tooManyFiles');
     expect(sysCode(.os(tcp::SysError(.poll, 6, 'f'))) == 6, 'os');
+    expect(sysCode(.addressNotAvailable(tcp::SysError(.bind, 8, 'g'))) == 8, 'addressNotAvailable');
+    expect(sysCode(.denied(tcp::SysError(.bind, 9, 'h'))) == 9, 'denied');
     expect(sysCode(.eof) == -1, 'eof carries none');
     expect(sysCode(.timeout) == -1, 'timeout carries none');
     expect(sysCode(.closed) == -1, 'closed carries none');
@@ -165,7 +172,7 @@ test tcp_every_error_reads_as_a_sentence
     expect("{$eof}" == 'the peer closed the connection', 'eof');
     expect("{$timeout}" == 'timed out', 'timeout');
     expect("{$closed}" == 'closed', 'closed');
-    expect($broken->message()->starts('an earlier write failed'), 'broken');
+    expect(str::from($broken)->starts('an earlier write failed'), 'broken');
     expect("{$refused}" == 'connect: Connection refused', "a system error names its call: {$refused}");
     expect("{$resolve}" == 'resolve nowhere.invalid: not known', "resolve names the host: {$resolve}");
     expect("{$invalid}" == 'a port is needed', 'invalid is its reason');
@@ -184,4 +191,30 @@ test tcp_every_op_has_its_name
         expect($ops[$i]->name() == $names[$i], "op {$i} is {$names[$i]}");
         $i = $i + 1;
     }
+}
+
+test tcp_an_http1_error_says_when_the_peer_is_gone_and_why
+{
+    tcp::http1::Error $truncated = .truncated;
+    tcp::http1::Error $timeout = .timeout;
+    tcp::http1::Error $reset = .transport(.reset(refusedSys()));
+    tcp::http1::Error $slow = .transport(.timeout);
+    assert($truncated->gone() && $truncated->cause() == null, 'truncated: it closed');
+    assert(!$timeout->gone() && $timeout->cause() == null, 'a timeout says nothing about the peer');
+    assert(!$slow->gone(), 'nor does one of the connection');
+    assert($reset->gone(), 'a transport reset');
+    tcp::Error $cause = guard $reset->cause() else {
+        die('a transport error carries its cause');
+    }
+    expect(sysCode($cause) == 61, 'kept whole');
+}
+
+test tcp_a_bind_to_an_address_of_another_machine_is_not_available
+{
+    // 192.0.2.0/24 is for documentation: no machine has it
+    tcp::Address $a = guard tcp::Address::parse('192.0.2.1', 0) else ($e) {
+        die("parse: {$e}");
+    }
+    string $why = failed(tcp::Listener::bind($a));
+    expect($why == 'addressNotAvailable', "not {$why}");
 }

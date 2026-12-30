@@ -253,9 +253,9 @@ test tcp_frame_size_must_fit_the_prefix
 test tcp_frame_errors_read_as_sentences
 {
     tcp::frame::Error $over = tcp::frame::Error::tooLarge(99);
-    assert($over->message()->contains('99'), 'tooLarge names the size');
+    assert(str::from($over)->contains('99'), 'tooLarge names the size');
     tcp::frame::Error $cut = tcp::frame::Error::truncated;
-    assert($cut->message() != tcp::frame::Error::end->message(), 'truncated is not a clean close');
+    assert(str::from($cut) != str::from(tcp::frame::Error::end), 'truncated is not a clean close');
     tcp::frame::Error $wrapped = tcp::frame::Error::transport(tcp::Error::timeout);
     assert("{$wrapped}" == 'timed out', 'a transport failure reads as its cause');
 }

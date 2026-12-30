@@ -74,3 +74,16 @@ test tcp_reuse_port_lets_listeners_share_a_port
     expect($plain == 'addressInUse', "one that does not ask to share is refused: {$plain}");
 }
 #[end]
+
+test tcp_a_bind_by_name_is_bound_by_its_deadline
+{
+    // a numeric host needs no lookup, so a passed deadline does not matter
+    assert(failed(tcp::Listener::bind(host: '127.0.0.1', 0, tcp::Deadline::now())) == 'ok');
+    // a name takes a thread, which cannot have answered yet
+    string $late = failed(tcp::Listener::bind(host: 'no-such-host.invalid', 0, tcp::Deadline::now()));
+    expect($late == 'timeout' || $late == 'resolve', "a passed deadline ends the lookup: {$late}");
+    tcp::Listener $l = guard tcp::Listener::bind(host: 'localhost', 0, ms(10000)) else ($e) {
+        die("listen on localhost: {$e}");
+    }
+    assert($l->local->port > 0);
+}
