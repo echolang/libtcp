@@ -1,0 +1,112 @@
+/**
+ * Datagram sockets on the loopback interface.
+ */
+
+private function bound() : tcp::Datagram
+{
+    tcp::Datagram $d = guard tcp::Datagram::bind(tcp::Address(loopback: 0)) else ($e) {
+        die("bind: {$e}");
+    }
+    return $d;
+}
+
+private function put(tcp::Datagram $from, const string& $bytes, const tcp::Address& $to) : void
+{
+    guard $from->send($bytes, to: $to, ms(1000)) else ($e) {
+        die("send: {$e}");
+    }
+}
+
+test tcp_a_datagram_arrives_whole_with_its_sender
+{
+    tcp::Datagram $a = bound();
+    tcp::Datagram $b = bound();
+    assert($b->local->port != 0);
+    string $big = pattern(4000);
+    put($a, $big, $b->local);
+    put($a, '', $b->local);
+    string $got = 'what was there before';
+    tcp::Address? $from = guard $b->receive($got, ms(2000)) else ($e) {
+        die("receive: {$e}");
+    }
+    tcp::Address $who = guard $from else {
+        die('nothing came');
+    }
+    assert($got == $big);
+    assert($who == $a->local);
+    tcp::Address? $second = guard $b->receive($got, ms(2000)) else ($e) {
+        die("receive: {$e}");
+    }
+    assert($second != null, 'an empty datagram is one too');
+    assert($got->empty());
+}
+
+test tcp_a_receive_ends_at_its_deadline
+{
+    tcp::Datagram $a = bound();
+    string $got = '';
+    tcp::Address? $from = guard $a->receive($got, ms(20)) else ($e) {
+        die("receive: {$e}");
+    }
+    assert($from == null);
+}
+
+test tcp_a_closed_datagram_socket_refuses
+{
+    tcp::Datagram $a = bound();
+    tcp::Datagram $b = bound();
+    $a->close();
+    $a->close();
+    string $got = '';
+    assert(failed($a->receive($got, ms(20))) == 'closed');
+    assert(failedStatus($a->send('x', to: $b->local, ms(20))) == 'closed');
+}
+
+test tcp_a_close_reaches_a_receive_that_waits
+{
+    tcp::Datagram $a = bound();
+    std::thread::task<string> $waits = guard std::thread::spawn(function() : string {
+        string $got = '';
+        return failed($a->receive($got, ms(300)));
+    }) else ($e) {
+        die('spawn failed');
+    }
+    std::thread::sleep(50);
+    $a->close();
+    assert($waits->wait() == 'closed');
+}
+
+test tcp_a_datagram_socket_refuses_what_it_cannot_send
+{
+    tcp::Datagram $a = bound();
+    tcp::Address $own = $a->local;
+    assert(failedStatus($a->send(pattern(65536), to: $own, ms(20))) == 'tooLarge');
+    assert(failedStatus($a->send('x', to: tcp::Address(unix: '/tmp/x'), ms(20))) == 'invalid');
+    assert(failed(tcp::Datagram::bind(tcp::Address(unix: '/tmp/x'))) == 'invalid');
+}
+
+test tcp_a_port_is_shared_only_when_both_say_so
+{
+    tcp::Datagram $alone = bound();
+    assert(failed(tcp::Datagram::bind($alone->local)) == 'addressInUse');
+    tcp::Datagram $one = guard tcp::Datagram::bind(tcp::Address(any: 0), shared: true);
+    tcp::Datagram $two = guard tcp::Datagram::bind($one->local, shared: true);
+    assert($one->local->port == $two->local->port);
+}
+
+test tcp_a_group_reaches_who_joined_it
+{
+    tcp::Address $group = guard tcp::Address::parse('239.255.77.7', 0);
+    tcp::Address $loop = tcp::Address(loopback: 0);
+    tcp::Datagram $hears = guard tcp::Datagram::bind(tcp::Address(any: 0), shared: true);
+    guard $hears->join($group, through: $loop) else ($e) {
+        die("join: {$e}");
+    }
+    tcp::Datagram $says = guard tcp::Datagram::bind(tcp::Address(any: 0));
+    guard $says->join($group, through: $loop);
+    put($says, 'anybody there', $group->with(port: $hears->local->port));
+    string $got = '';
+    tcp::Address? $from = guard $hears->receive($got, ms(2000));
+    assert($from != null, 'the group was not heard');
+    assert($got == 'anybody there');
+}

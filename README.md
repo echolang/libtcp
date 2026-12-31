@@ -437,6 +437,21 @@ Nothing past the answer is consumed: the reader keeps it for the next one. `reus
 
 `reusable` does not look at the reader. Unless you pipeline, bytes left in it after the answer were never asked for, and the next request would take them for its own answer. Close the connection then, and also when an idle one turns readable.
 
+## Datagrams
+
+`Datagram` is a UDP socket: messages that arrive whole, twice, late or never.
+
+```echo
+tcp::Datagram $d = guard tcp::Datagram::bind(tcp::Address(any: 5353), shared: true);
+guard $d->join($group);
+guard $d->send($question, to: $group, tcp::Deadline(ms: 100));
+
+string $answer = '';
+tcp::Address? $from = guard $d->receive($answer, tcp::Deadline(ms: 500));
+```
+
+`receive` replaces what the string held, and null means nobody wrote before the deadline. `join` takes an IPv4 multicast group, and with `through:` the address of the interface to use. `shared` lets other sockets of the machine have the same port. `close` is safe from any thread but wakes nobody: a waiting `receive` answers `.closed` when its deadline passes.
+
 ## Wire
 
 Fixed-width integers as wire protocols lay them out, read at an offset of a string and appended onto one. Big-endian is network order (frames, Postgres). Little-endian is MySQL and most game protocols. `le24` is MySQL's packet length.

@@ -261,6 +261,30 @@ void tcp_cancel(int64_t h);
 /* release a connection; safe on a negative one */
 void tcp_close(int64_t h);
 
+/*
+ * A datagram socket (UDP) bound to at, IPv4 or IPv6. With shared not 0 other
+ * sockets may bind the same port as well, as everybody who listens to one
+ * multicast group on a machine does. Closed with tcp_close; its endpoint
+ * is tcp_local. tcp_cancel wakes nobody here: a receive ends at its timeout.
+ */
+int64_t tcp_udp_open(const tcp_addr *at, int32_t shared, tcp_err *err);
+
+/*
+ * Hear what is sent to the IPv4 multicast group, and send to groups, through
+ * the interface whose own address through is; NULL leaves the interface to
+ * the system. 0, or TCP_ERR.
+ */
+int32_t tcp_udp_join(int64_t h, const tcp_addr *group, const tcp_addr *through, tcp_err *err);
+
+/* one datagram to one address, whole or not at all: 0, TCP_TIMEOUT, or TCP_ERR */
+int32_t tcp_udp_send(int64_t h, const tcp_addr *to, const uint8_t *buf, int64_t len, int32_t timeout_ms, tcp_err *err);
+
+/*
+ * The next datagram, and who sent it: its size, which may be 0, TCP_TIMEOUT,
+ * or TCP_ERR. What does not fit in len is lost.
+ */
+int64_t tcp_udp_recv(int64_t h, uint8_t *buf, int64_t len, int32_t timeout_ms, tcp_addr *from, tcp_err *err);
+
 /* set one option; 0, or TCP_ERR. KEEPALIVE takes the idle seconds, 0 turns it off */
 int32_t tcp_set_option(int64_t h, int32_t opt, int64_t value, tcp_err *err);
 

@@ -57,6 +57,30 @@ test tcp_accepted_streams_take_the_listener_options
     assert($got == 'tuned', 'a stream set up with every option still carries bytes');
 }
 
+test tcp_a_port_in_time_wait_is_bound_again
+{
+    tcp::Listener $l = guard tcp::Listener::bind(tcp::Address(loopback: 0)) else ($e) {
+        die("listen: {$e}");
+    }
+    tcp::Address $at = $l->local;
+    tcp::Stream $c = connectLocal($at->port);
+    tcp::Stream $s = acceptOne($l);
+    string $taken = failed(tcp::Listener::bind($at));
+    expect($taken == 'addressInUse', "a port that is listening is refused: {$taken}");
+
+    // the server hangs up first, so its side of the connection is the one left in TIME_WAIT
+    $s->close();
+    string $rest = '';
+    string $end = failed($c->read($rest, 16, ms(5000)));
+    expect($end == 'eof', "the client hears the end: {$end}");
+    $c->close();
+    $l->close();
+    std::thread::sleep(50);
+
+    string $again = failed(tcp::Listener::bind($at));
+    expect($again == 'ok', "the port binds again: {$again}");
+}
+
 #[if: os != windows]
 test tcp_reuse_port_lets_listeners_share_a_port
 {

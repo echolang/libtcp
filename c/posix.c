@@ -149,7 +149,12 @@ static int64_t now_ms(void)
 {
     struct timespec ts;
 
+#if defined(__APPLE__)
+    /* the same clock without the wall time macOS works CLOCK_MONOTONIC out from: about half the cost */
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+#else
     clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
 }
 
@@ -1179,6 +1184,137 @@ void tcp_close(int64_t h)
     }
 }
 
+int64_t tcp_udp_open(const tcp_addr *at, int32_t shared, tcp_err *err)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl;
+    int one = 1;
+    int code;
+    int fd;
+
+    if (at == NULL || at->family == TCP_FAMILY_UNIX || to_sockaddr(at, &ss, &sl) != 0) {
+        return fail_as(err, TCP_K_INVALID, EINVAL);
+    }
+
+    fd = socket(ss.ss_family, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return fail(err, errno);
+    }
+
+    if (make_ready(fd) != 0) {
+        goto failed;
+    }
+
+    if (shared) {
+        if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0) {
+            goto failed;
+        }
+
+#ifdef SO_REUSEPORT
+        if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) != 0) {
+            goto failed;
+        }
+#endif
+    }
+
+    if (bind(fd, (struct sockaddr *)&ss, sl) != 0) {
+        goto failed;
+    }
+
+    return fd;
+
+failed:
+    code = errno;
+    close(fd);
+    return fail(err, code);
+}
+
+int32_t tcp_udp_join(int64_t h, const tcp_addr *group, const tcp_addr *through, tcp_err *err)
+{
+    struct ip_mreq req;
+
+    if (group == NULL || group->family != 4 || (through != NULL && through->family != 4)) {
+        return (int32_t)fail_as(err, TCP_K_INVALID, EINVAL);
+    }
+
+    memset(&req, 0, sizeof req);
+    memcpy(&req.imr_multiaddr, group->bytes, 4);
+    if (through != NULL) {
+        memcpy(&req.imr_interface, through->bytes, 4);
+        if (setsockopt((int)h, IPPROTO_IP, IP_MULTICAST_IF, &req.imr_interface, sizeof req.imr_interface) != 0) {
+            return (int32_t)fail(err, errno);
+        }
+    }
+
+    if (setsockopt((int)h, IPPROTO_IP, IP_ADD_MEMBERSHIP, &req, sizeof req) != 0) {
+        return (int32_t)fail(err, errno);
+    }
+
+    return 0;
+}
+
+int32_t tcp_udp_send(int64_t h, const tcp_addr *to, const uint8_t *buf, int64_t len, int32_t timeout_ms, tcp_err *err)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl;
+    int64_t deadline = deadline_of(timeout_ms);
+    int ready;
+
+    if (to == NULL || len < 0 || to->family == TCP_FAMILY_UNIX || to_sockaddr(to, &ss, &sl) != 0) {
+        return (int32_t)fail_as(err, TCP_K_INVALID, EINVAL);
+    }
+
+    for (;;) {
+        if (sendto((int)h, buf, (size_t)len, SEND_FLAGS, (struct sockaddr *)&ss, sl) >= 0) {
+            return 0;
+        }
+
+        if (errno != EINTR && !would_block(errno)) {
+            return (int32_t)fail(err, errno);
+        }
+
+        ready = wait_for((int)h, POLLOUT, deadline, -1, err);
+        if (ready <= 0) {
+            return ready == 0 ? TCP_TIMEOUT : TCP_ERR;
+        }
+    }
+}
+
+int64_t tcp_udp_recv(int64_t h, uint8_t *buf, int64_t len, int32_t timeout_ms, tcp_addr *from, tcp_err *err)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl;
+    int64_t deadline = deadline_of(timeout_ms);
+    ssize_t got;
+    int ready;
+
+    if (len <= 0) {
+        return fail_as(err, TCP_K_INVALID, EINVAL);
+    }
+
+    for (;;) {
+        ready = wait_for((int)h, POLLIN, deadline, -1, err);
+        if (ready <= 0) {
+            return ready == 0 ? TCP_TIMEOUT : TCP_ERR;
+        }
+
+        sl = sizeof ss;
+        got = recvfrom((int)h, buf, (size_t)len, 0, (struct sockaddr *)&ss, &sl);
+        if (got >= 0) {
+            if (from != NULL) {
+                from_sockaddr((struct sockaddr *)&ss, (size_t)sl, from);
+            }
+
+            return (int64_t)got;
+        }
+
+        /* refused: an earlier send reached a port nobody listens on, which is no news of this one */
+        if (errno != EINTR && errno != ECONNREFUSED && !would_block(errno)) {
+            return fail(err, errno);
+        }
+    }
+}
+
 int32_t tcp_set_option(int64_t h, int32_t opt, int64_t value, tcp_err *err)
 {
     int v = value > INT32_MAX ? INT32_MAX : value < 0 ? 0 : (int)value;
@@ -1497,12 +1633,27 @@ void tcp_poll_close(int64_t p)
  * deletes both filters and adds them again, the only way to clear EV_DISPATCH; finding neither
  * to delete, it takes its add back and answers ENOENT, as a REMOVE does.
  */
+/*
+ * How one descriptor is registered. held is 0, or HELD with its TCP_EV_* interest and
+ * HELD_ONESHOT, and HELD_PENDING until the kernel has it too. Written under the poller's lock,
+ * and read without it.
+ */
+typedef struct kslot {
+    uint64_t token;
+    uint32_t held;
+} kslot;
+
+#define HELD 0x80
+#define HELD_ONESHOT 0x40
+#define HELD_PENDING 0x100
+
+/* page k holds 64 << k slots, so these cover every int, and a slot never moves once it is there */
+#define KPAGES 26
+
 typedef struct kpoll {
     int kq;
     pthread_mutex_t lock;
-    uint64_t *tokens;
-    uint8_t *held;
-    int cap;
+    kslot *pages[KPAGES];
 } kpoll;
 
 /*
@@ -1542,44 +1693,72 @@ int64_t tcp_poll_open(tcp_err *err)
     return (int64_t)(intptr_t)p;
 }
 
-/* kpoll.held: 0, or how a handle is registered: HELD, its TCP_EV_* interest, and HELD_ONESHOT */
-#define HELD 0x80
-#define HELD_ONESHOT 0x40
-
-/* room for fd in the token table: 0, or -1 out of memory */
-static int poll_reserve(kpoll *p, int fd)
+/* the page fd's slot is on, and which one of that page it is */
+static int poll_page(int fd, size_t *at)
 {
-    int cap = p->cap > 0 ? p->cap : 64;
-    uint64_t *tokens;
-    uint8_t *held;
+    uint32_t n = (uint32_t)fd + 64;
+    int top = 31 - __builtin_clz(n);
 
-    if (fd < p->cap) {
-        return 0;
+    *at = n - (1u << top);
+    return top - 6;
+}
+
+/* fd's slot, or NULL when nothing near it was ever registered */
+static kslot *poll_slot(kpoll *p, int fd)
+{
+    size_t at;
+    int k = poll_page(fd, &at);
+    kslot *page = __atomic_load_n(&p->pages[k], __ATOMIC_ACQUIRE);
+
+    return page == NULL ? NULL : &page[at];
+}
+
+/* poll_slot, made if it is not there yet: NULL out of memory. Under the lock */
+static kslot *poll_reserve(kpoll *p, int fd)
+{
+    size_t at;
+    int k = poll_page(fd, &at);
+    kslot *page = p->pages[k];
+
+    if (page == NULL) {
+        page = calloc((size_t)64 << k, sizeof *page);
+        if (page == NULL) {
+            return NULL;
+        }
+
+        __atomic_store_n(&p->pages[k], page, __ATOMIC_RELEASE);
     }
 
-    if (fd >= INT32_MAX / 2) {
-        return -1;
-    }
+    return &page[at];
+}
 
-    while (cap <= fd) {
-        cap *= 2;
-    }
+static uint32_t poll_held(const kslot *slot)
+{
+    return slot == NULL ? 0 : __atomic_load_n(&slot->held, __ATOMIC_ACQUIRE);
+}
 
-    tokens = realloc(p->tokens, (size_t)cap * sizeof *tokens);
-    if (tokens == NULL) {
-        return -1;
-    }
+static int poll_both(const kslot *slot)
+{
+    return (poll_held(slot) & (TCP_EV_READ | TCP_EV_WRITE)) == (TCP_EV_READ | TCP_EV_WRITE);
+}
 
-    p->tokens = tokens;
-    held = realloc(p->held, (size_t)cap);
-    if (held == NULL) {
-        return -1;
-    }
+/* what a registration is about to be: pending first, so whoever reads the new token sees that too */
+static void poll_pend(kslot *slot, uint32_t how, uint64_t token)
+{
+    __atomic_store_n(&slot->held, how | HELD_PENDING, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->token, token, __ATOMIC_RELEASE);
+}
 
-    memset(held + p->cap, 0, (size_t)(cap - p->cap));
-    p->held = held;
-    p->cap = cap;
-    return 0;
+/* what the kernel now has: how, or 0 for nothing */
+static void poll_settle(kslot *slot, uint32_t how)
+{
+    __atomic_store_n(&slot->held, how, __ATOMIC_RELEASE);
+}
+
+/* whether the kernel has exactly this registration. The token is read first: see poll_pend */
+static int poll_settled(const kslot *slot, uint32_t how, uint64_t token)
+{
+    return slot != NULL && __atomic_load_n(&slot->token, __ATOMIC_ACQUIRE) == token && poll_held(slot) == how;
 }
 
 static void poll_change(struct kevent *ev, int fd, int16_t filter, unsigned short flags, uint64_t token)
@@ -1638,12 +1817,28 @@ static int poll_apply(kpoll *p, struct kevent *changes, int n, tcp_err *err)
     return missing;
 }
 
+/* turn the filters of a oneshot back on, as they were */
+static int32_t poll_rearm(kpoll *p, int fd, int32_t interest, uint64_t token, tcp_err *err)
+{
+    struct kevent changes[2];
+    int n = poll_changes(changes, fd, interest, EV_ENABLE | EV_DISPATCH, token);
+    int i;
+
+    for (i = 0; i < n; i++) {
+        changes[i].flags &= (unsigned short)~EV_RECEIPT;
+    }
+
+    /* no receipts to copy out: with no room for events, a change that fails is the errno */
+    return kevent(p->kq, changes, n, NULL, 0, NULL) < 0 ? (int32_t)fail(err, errno) : 0;
+}
+
 int32_t tcp_poll_ctl(int64_t handle, int32_t op, int64_t h, uint64_t token, int32_t interest, int32_t oneshot, tcp_err *err)
 {
     kpoll *p = (kpoll *)(intptr_t)handle;
     struct kevent changes[4];
     unsigned short on = EV_ADD | EV_ENABLE | (oneshot ? EV_DISPATCH : 0);
-    uint8_t how;
+    kslot *slot;
+    uint32_t how;
     int fd = (int)h;
     int n = 0;
     int missing;
@@ -1657,29 +1852,32 @@ int32_t tcp_poll_ctl(int64_t handle, int32_t op, int64_t h, uint64_t token, int3
         return (int32_t)fail_as(err, TCP_K_INVALID, EINVAL);
     }
 
-    how = (uint8_t)(HELD | (interest & (TCP_EV_READ | TCP_EV_WRITE)) | (oneshot ? HELD_ONESHOT : 0));
-    pthread_mutex_lock(&p->lock);
+    how = HELD | (uint32_t)(interest & (TCP_EV_READ | TCP_EV_WRITE)) | (oneshot ? HELD_ONESHOT : 0);
+    slot = poll_slot(p, fd);
 
     /*
-     * A oneshot armed again as it was, which a server does on every request: its filters are there,
-     * only disabled. One change turns each back on, outside the lock, and a handle closed since
-     * answers ENOENT as it would below.
+     * A oneshot armed again as it was, which a server does on every request, from many threads: its
+     * filters are there, only disabled. One change turns each back on, without the lock, and a
+     * handle closed since answers ENOENT as it would below. One still pending waits for the lock:
+     * its filters may be gone for the moment.
      */
-    if (op == TCP_POLL_MODIFY && oneshot && fd < p->cap && p->held[fd] == how && p->tokens[fd] == token) {
-        pthread_mutex_unlock(&p->lock);
-        n = poll_changes(changes, fd, interest, EV_ENABLE | EV_DISPATCH, token);
-        missing = poll_apply(p, changes, n, err);
-        if (missing > 0) {
-            return (int32_t)fail(err, ENOENT);
-        }
+    if (op == TCP_POLL_MODIFY && oneshot && poll_settled(slot, how, token)) {
+        return poll_rearm(p, fd, interest, token, err);
+    }
 
-        return missing < 0 ? TCP_ERR : 0;
+    pthread_mutex_lock(&p->lock);
+    slot = poll_slot(p, fd);
+
+    /* another thread did the same while this one waited: deleting now would fail those rearming it */
+    if (op == TCP_POLL_MODIFY && oneshot && poll_settled(slot, how, token)) {
+        rc = poll_rearm(p, fd, interest, token, err);
+        goto out;
     }
 
     if (op == TCP_POLL_ADD) {
-        if (fd < p->cap && p->held[fd]) {
-            poll_change(&changes[0], fd, EVFILT_READ, 0, p->tokens[fd]);
-            poll_change(&changes[1], fd, EVFILT_WRITE, 0, p->tokens[fd]);
+        if (poll_held(slot)) {
+            poll_change(&changes[0], fd, EVFILT_READ, 0, slot->token);
+            poll_change(&changes[1], fd, EVFILT_WRITE, 0, slot->token);
             missing = poll_apply(p, changes, 2, err);
             if (missing < 0) {
                 rc = TCP_ERR;
@@ -1691,10 +1889,11 @@ int32_t tcp_poll_ctl(int64_t handle, int32_t op, int64_t h, uint64_t token, int3
                 goto out;
             }
 
-            p->held[fd] = 0;
+            poll_settle(slot, 0);
         }
 
-        if (poll_reserve(p, fd) != 0) {
+        slot = poll_reserve(p, fd);
+        if (slot == NULL) {
             rc = (int32_t)fail(err, ENOMEM);
             goto out;
         }
@@ -1707,8 +1906,21 @@ int32_t tcp_poll_ctl(int64_t handle, int32_t op, int64_t h, uint64_t token, int3
         n += poll_changes(&changes[n], fd, interest, on, token);
     }
 
+    /* before the kernel knows: a wait on another thread may report it at once, and looks here */
+    if (slot != NULL && op != TCP_POLL_REMOVE) {
+        poll_pend(slot, how, token);
+    }
+
     missing = poll_apply(p, changes, n, err);
     if (missing < 0) {
+        /* some of the changes may have landed: leave nothing in the kernel the table does not know */
+        poll_change(&changes[0], fd, EVFILT_READ, EV_DELETE, token);
+        poll_change(&changes[1], fd, EVFILT_WRITE, EV_DELETE, token);
+        poll_apply(p, changes, 2, NULL);
+        if (slot != NULL) {
+            poll_settle(slot, 0);
+        }
+
         rc = TCP_ERR;
         goto out;
     }
@@ -1722,17 +1934,11 @@ int32_t tcp_poll_ctl(int64_t handle, int32_t op, int64_t h, uint64_t token, int3
             poll_apply(p, changes, 2, NULL);
         }
 
-        if (fd < p->cap) {
-            p->held[fd] = 0;
-        }
-
         rc = (int32_t)fail(err, ENOENT);
-        goto out;
     }
 
-    if (fd < p->cap) {
-        p->held[fd] = op != TCP_POLL_REMOVE ? how : 0;
-        p->tokens[fd] = token;
+    if (slot != NULL) {
+        poll_settle(slot, op == TCP_POLL_REMOVE || rc != 0 ? 0 : how);
     }
 
 out:
@@ -1751,7 +1957,7 @@ int32_t tcp_poll_wait(int64_t handle, tcp_event *out, int32_t max, int32_t timeo
     int16_t slots[MERGE_SLOTS];
     struct timespec ts;
     int64_t deadline = deadline_of(timeout_ms);
-    int wait;
+    int wait = timeout_ms;
     int n;
     int i;
     int k = 0;
@@ -1766,12 +1972,16 @@ int32_t tcp_poll_wait(int64_t handle, tcp_event *out, int32_t max, int32_t timeo
     }
 
     /* a signal cuts the wait short; 0 has to mean the deadline passed, so wait out the rest */
-    do {
-        wait = left_ms(deadline);
+    for (;;) {
         ts.tv_sec = wait / 1000;
         ts.tv_nsec = (long)(wait % 1000) * 1000000L;
         n = kevent(p->kq, NULL, 0, events, max, wait < 0 ? NULL : &ts);
-    } while (n < 0 && errno == EINTR);
+        if (n >= 0 || errno != EINTR) {
+            break;
+        }
+
+        wait = left_ms(deadline);
+    }
 
     if (n < 0) {
         return (int32_t)fail(err, errno);
@@ -1824,12 +2034,12 @@ int32_t tcp_poll_wait(int64_t handle, tcp_event *out, int32_t max, int32_t timeo
 
     /*
      * A oneshot .both is two knotes, and EV_DISPATCH stops only the one that fired: stop its twin
-     * before the token goes out, so the registration reports once until a MODIFY. The twin may
-     * not exist (a oneshot .read), which is an ENOENT receipt and nothing to stop. Two threads
-     * waiting on one poller can still each take one half in the moment between.
+     * before the token goes out, so the registration reports once until a MODIFY. A oneshot for one
+     * direction has no twin, and costs no call here. Two threads waiting on one poller can still
+     * each take one half in the moment between.
      */
     for (i = 0; i < count; i++) {
-        if (dispatch[i] && fired[i] != (TCP_EV_READ | TCP_EV_WRITE)) {
+        if (dispatch[i] && fired[i] != (TCP_EV_READ | TCP_EV_WRITE) && poll_both(poll_slot(p, idents[i]))) {
             int16_t twin = (fired[i] & TCP_EV_READ) ? EVFILT_WRITE : EVFILT_READ;
 
             poll_change(&twins[k++], idents[i], twin, EV_DISABLE, out[i].token);
@@ -1847,6 +2057,7 @@ int32_t tcp_poll_wait(int64_t handle, tcp_event *out, int32_t max, int32_t timeo
 void tcp_poll_close(int64_t handle)
 {
     kpoll *p = (kpoll *)(intptr_t)handle;
+    int k;
 
     if (p == NULL) {
         return;
@@ -1854,8 +2065,10 @@ void tcp_poll_close(int64_t handle)
 
     close(p->kq);
     pthread_mutex_destroy(&p->lock);
-    free(p->tokens);
-    free(p->held);
+    for (k = 0; k < KPAGES; k++) {
+        free(p->pages[k]);
+    }
+
     free(p);
 }
 

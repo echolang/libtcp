@@ -525,7 +525,6 @@ int64_t tcp_listen(const tcp_addr *at, int32_t backlog, int32_t flags, tcp_err *
     int sl;
     SOCKET s;
     listener *l;
-    BOOL one = TRUE;
     DWORD v6only;
     int code;
 
@@ -554,12 +553,10 @@ int64_t tcp_listen(const tcp_addr *at, int32_t backlog, int32_t flags, tcp_err *
         return fail(err, code);
     }
 
-    /* not SO_REUSEADDR: on Windows that lets a second socket take a port that is already bound. A
-       unix socket has no port: its file is what is taken */
-    if (ss.ss_family != AF_UNIX && setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof one) != 0) {
-        goto failed;
-    }
-
+    /* no address option. SO_REUSEADDR lets a second socket take a port that is already bound here,
+       and SO_EXCLUSIVEADDRUSE keeps the port while connections this listener accepted wait out
+       TIME_WAIT, so a server that stopped could not listen on it again for minutes. With neither, a
+       port in TIME_WAIT binds again and one that is listening does not */
     if (ss.ss_family == AF_INET6) {
         /* one family unless asked: "::" then takes IPv4 too, as ::ffff:a.b.c.d */
         v6only = (flags & TCP_LISTEN_DUAL_STACK) ? 0 : 1;
@@ -1409,6 +1406,154 @@ void tcp_close(int64_t h)
 {
     if (h >= 0) {
         (void)closesocket((SOCKET)h);
+    }
+}
+
+int64_t tcp_udp_open(const tcp_addr *at, int32_t shared, tcp_err *err)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl;
+    BOOL one = TRUE;
+    int code;
+    SOCKET s;
+
+    if (at == NULL || at->family == TCP_FAMILY_UNIX || to_sockaddr(at, &ss, &sl) != 0) {
+        return fail_as(err, TCP_K_INVALID, WSAEINVAL);
+    }
+
+    if (ready(err) != 0) {
+        return TCP_ERR;
+    }
+
+    s = WSASocketW(ss.ss_family, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if (s == INVALID_SOCKET) {
+        return fail(err, WSAGetLastError());
+    }
+
+    code = make_ready(s);
+    if (code != 0) {
+        closesocket(s);
+        return fail(err, code);
+    }
+
+    if (shared) {
+        if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one) != 0) {
+            goto failed;
+        }
+    }
+
+    if (bind(s, (struct sockaddr *)&ss, sl) != 0) {
+        goto failed;
+    }
+
+    return (int64_t)s;
+
+failed:
+    code = WSAGetLastError();
+    closesocket(s);
+    return fail(err, code);
+}
+
+int32_t tcp_udp_join(int64_t h, const tcp_addr *group, const tcp_addr *through, tcp_err *err)
+{
+    struct ip_mreq req;
+
+    if (group == NULL || group->family != 4 || (through != NULL && through->family != 4)) {
+        return (int32_t)fail_as(err, TCP_K_INVALID, WSAEINVAL);
+    }
+
+    memset(&req, 0, sizeof req);
+    memcpy(&req.imr_multiaddr, group->bytes, 4);
+    if (through != NULL) {
+        memcpy(&req.imr_interface, through->bytes, 4);
+        if (setsockopt((SOCKET)h, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&req.imr_interface, sizeof req.imr_interface) != 0) {
+            return (int32_t)fail(err, WSAGetLastError());
+        }
+    }
+
+    if (setsockopt((SOCKET)h, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&req, sizeof req) != 0) {
+        return (int32_t)fail(err, WSAGetLastError());
+    }
+
+    return 0;
+}
+
+int32_t tcp_udp_send(int64_t h, const tcp_addr *to, const uint8_t *buf, int64_t len, int32_t timeout_ms, tcp_err *err)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl;
+    int64_t deadline = deadline_of(timeout_ms);
+    int waited;
+    int code;
+
+    if (to == NULL || len < 0 || len > INT_MAX || to->family == TCP_FAMILY_UNIX || to_sockaddr(to, &ss, &sl) != 0) {
+        return (int32_t)fail_as(err, TCP_K_INVALID, WSAEINVAL);
+    }
+
+    for (;;) {
+        if (sendto((SOCKET)h, (const char *)buf, (int)len, 0, (struct sockaddr *)&ss, sl) >= 0) {
+            return 0;
+        }
+
+        code = WSAGetLastError();
+        if (!would_block(code)) {
+            return (int32_t)fail(err, code);
+        }
+
+        waited = wait_for((SOCKET)h, 1, deadline, INVALID_SOCKET, err);
+        if (waited <= 0) {
+            return waited == 0 ? TCP_TIMEOUT : TCP_ERR;
+        }
+    }
+}
+
+int64_t tcp_udp_recv(int64_t h, uint8_t *buf, int64_t len, int32_t timeout_ms, tcp_addr *from, tcp_err *err)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl;
+    int64_t deadline = deadline_of(timeout_ms);
+    int got;
+    int waited;
+    int code;
+
+    if (len <= 0) {
+        return fail_as(err, TCP_K_INVALID, WSAEINVAL);
+    }
+
+    if (len > INT_MAX) {
+        len = INT_MAX;
+    }
+
+    for (;;) {
+        waited = wait_for((SOCKET)h, 0, deadline, INVALID_SOCKET, err);
+        if (waited <= 0) {
+            return waited == 0 ? TCP_TIMEOUT : TCP_ERR;
+        }
+
+        sl = sizeof ss;
+        got = recvfrom((SOCKET)h, (char *)buf, (int)len, 0, (struct sockaddr *)&ss, &sl);
+        if (got >= 0) {
+            if (from != NULL) {
+                from_sockaddr((struct sockaddr *)&ss, (size_t)sl, from);
+            }
+
+            return (int64_t)got;
+        }
+
+        code = WSAGetLastError();
+        if (code == WSAEMSGSIZE) {
+            /* longer than len: the start of it is there, as on POSIX */
+            if (from != NULL) {
+                from_sockaddr((struct sockaddr *)&ss, (size_t)sl, from);
+            }
+
+            return len;
+        }
+
+        /* reset: an earlier send reached a port nobody listens on, which is no news of this one */
+        if (code != WSAECONNRESET && !would_block(code)) {
+            return fail(err, code);
+        }
     }
 }
 

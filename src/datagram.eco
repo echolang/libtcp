@@ -1,0 +1,177 @@
+/**
+ * A UDP socket: single messages that arrive whole, twice, late or never. For protocols that find
+ * each other on a local network or send a value again before a lost one would matter. Frames, a
+ * `Reader` and the rest of this library are about streams and do not work on one.
+ */
+
+namespace tcp;
+
+// the longest a UDP datagram can be
+internal const usize DATAGRAM_MAX = 65535;
+
+/**
+ * `#[atomic]` so one thread can receive while another sends. `close` is safe from any thread, but
+ * wakes nobody: a receive that waits answers `.closed` when its deadline passes, so give one that
+ * should end soon a short one.
+ */
+#[atomic]
+public class Datagram
+{
+    /**
+     * Where it is bound, with the port the system picked for port 0.
+     */
+    public const Address $local;
+    private const int64 $fd;
+    private Gate $gate;
+
+    internal constructor(int64 $fd, Address $local)
+    {
+        $this->fd = $fd;
+        $this->local = $local;
+        $this->gate = Gate();
+    }
+
+    destructor()
+    {
+        if (!$this->gate->released()) {
+            tcp_close($this->fd);
+        }
+    }
+
+    /**
+     * Bind to `$at`, IPv4 or IPv6. With `shared`, other sockets of this machine may bind the same
+     * port, which everybody who listens to one multicast group has to allow.
+     */
+    public static function bind(const Address& $at, shared: bool $shared = false) : result<Datagram, Error>
+    {
+        if ($at->family == Family::unix) {
+            return .error(.invalid('a datagram socket is IPv4 or IPv6'));
+        }
+
+        tcp_addr $raw = $at->raw();
+        tcp_err $err = tcp_err();
+        int32 $flag = 0;
+        if ($shared) {
+            $flag = 1;
+        }
+        int64 $fd = tcp_udp_open(&$raw, $flag, &$err);
+        if ($fd < 0) {
+            return .error(failure(.bind, $err));
+        }
+
+        tcp_addr $bound = tcp_addr();
+        if (tcp_local($fd, &$bound, &$err) < 0) {
+            tcp_close($fd);
+            return .error(failure(.bind, $err));
+        }
+        return .ok(Datagram($fd, Address(raw: $bound)));
+    }
+
+    /**
+     * Hear what is sent to the IPv4 multicast `$group`, whose port is not looked at, and send to
+     * groups the same way: through the interface that has the address `$through`, or the one the
+     * system picks.
+     */
+    public function join(const Address& $group, through: Address? $through = null) : status<Error>
+    {
+        if ($group->family != Family::v4) {
+            return .error(.invalid('only an IPv4 group can be joined'));
+        }
+        if (!$this->gate->enter()) {
+            return .error(.closed);
+        }
+
+        tcp_addr $raw = $group->raw();
+        tcp_err $err = tcp_err();
+        int32 $code = 0;
+        if ($through == null) {
+            $code = tcp_udp_join($this->fd, &$raw, null, &$err);
+        } else {
+            Address $own = guard $through;
+            tcp_addr $by = $own->raw();
+            $code = tcp_udp_join($this->fd, &$raw, &$by, &$err);
+        }
+        bool $closed = $this->leave();
+        if ($code < 0) {
+            return .error(outcome(.option, $code as int64, $err, $closed));
+        }
+        return .ok;
+    }
+
+    /**
+     * Send `$bytes` to `$to` as one datagram. That it went says nothing about whether it arrives.
+     */
+    public function send(const string& $bytes, to: const Address& $to, Deadline $by) : status<Error>
+    {
+        if ($to->family == Family::unix) {
+            return .error(.invalid('a datagram goes to an IPv4 or IPv6 address'));
+        }
+        if ($bytes->size() > DATAGRAM_MAX) {
+            return .error(.tooLarge($bytes->size() as uint64));
+        }
+        if (!$this->gate->enter()) {
+            return .error(.closed);
+        }
+
+        tcp_addr $raw = $to->raw();
+        tcp_err $err = tcp_err();
+        int32 $code = tcp_udp_send($this->fd, &$raw, $bytes->data(), $bytes->size() as int64, $by->ms(), &$err);
+        bool $closed = $this->leave();
+        if ($code < 0) {
+            return .error(outcome(.write, $code as int64, $err, $closed));
+        }
+        return .ok;
+    }
+
+    /**
+     * The next datagram in place of what `$into` held: who sent it, or null when none came before
+     * the deadline. One buffer kept from call to call allocates once.
+     */
+    public function receive(string& $into, Deadline $by) : result<Address?, Error>
+    {
+        if (!$this->gate->enter()) {
+            return .error(.closed);
+        }
+
+        $into->clear();
+        $into->reserve(DATAGRAM_MAX);
+        tcp_addr $from = tcp_addr();
+        tcp_err $err = tcp_err();
+        int64 $got = tcp_udp_recv($this->fd, $into->spare(), DATAGRAM_MAX as int64, $by->ms(), &$from, &$err);
+        bool $closed = $this->leave();
+        if ($got == TCP_TIMEOUT && !$closed) {
+            return .ok(null);
+        }
+        if ($got < 0 || $closed) {
+            return .error(outcome(.read, $got, $err, $closed));
+        }
+
+        $into->commit($got as usize);
+        return .ok(Address(raw: $from));
+    }
+
+    public function close() : void
+    {
+        if ($this->gate->shut() >= 0) {
+            $this->leave();
+        }
+    }
+
+    public const function closed() : bool
+    {
+        return $this->gate->released();
+    }
+
+    /**
+     * Counts a call out, and gives the socket back when it was the last one in after a close.
+     * True when it was closed by then.
+     */
+    private function leave() : bool
+    {
+        Exit $exit = $this->gate->leave();
+        if ($exit->last) {
+            tcp_close($this->fd);
+        }
+        return $exit->closed;
+    }
+}
