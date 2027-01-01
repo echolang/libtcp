@@ -8,7 +8,7 @@
  */
 
 #[module: "libtcp"]
-#[version: "1.0.0"] // x-release-please-version
+#[version: "1.0.1"] // x-release-please-version
 #[epm::echoc: ">=0.19.0"]
 #[epm::license: "MIT"]
 #[epm::description: "tcp sockets, readiness and length-prefixed frames for echolang"]
